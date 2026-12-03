@@ -95,10 +95,11 @@ public final class ScanCache {
      * {@link #getFresh} 做时间维度的新鲜度过滤——「缓存里有没有」与「地址新不新鲜」双重把关。
      */
     public void remove(String stableId) {
-        QDevice removed = byStableId.remove(stableId);
-        if (removed != null) {
-            macToStableId.entrySet().removeIf(e -> e.getValue().equals(stableId));
-        }
+        // 只作废地址数据（lookup 只查 byStableId，足以保证「等重新广播」语义）。
+        // 【不要】同时删除 macToStableId 身份绑定：ScanEngine 给设备分配 stableId 时依赖
+        // findByMac 的绑定——绑定在，该设备所有帧都归到同一 stableId；绑定丢失后，不带设备 MAC
+        // 的普通帧会按 BLE 地址哈希出另一个 stableId，导致重寻址永远查不到原 stableId。
+        byStableId.remove(stableId);
     }
 
     /**

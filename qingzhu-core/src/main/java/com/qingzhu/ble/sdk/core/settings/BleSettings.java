@@ -93,7 +93,16 @@ public final class BleSettings {
                     "单条 SEND 命令等待设备应答的超时（毫秒）：>0 启用，0 = 不启用；"
                             + "CONNECT 与 noAck 命令不启用。单条命令可用 QCommand.Builder.timeout(ms) 覆盖"),
             ProtocolParam.ofBool("ble.debugLog", true,
-                    "输出 debug/warning 日志：关闭后只输出错误日志（e），减少扫描/连接高频日志的 logcat 开销")));
+                    "输出 debug/warning 日志：关闭后只输出错误日志（e），减少扫描/连接高频日志的 logcat 开销"),
+            ProtocolParam.ofLong("ble.disconnectFallbackMs", 3000L,
+                    "断开 GATT 后等待系统 DISCONNECTED 回调的兜底超时（毫秒）：回调迟迟不来时强制 close，"
+                            + "避免每台设备白等。批量短连接场景可调小（如 1500）"),
+            ProtocolParam.ofLong("ble.releaseSettleMs", 1000L,
+                    "连接释放后等待从机复位的时间（毫秒）：期间该设备的新连接请求排队。"
+                            + "批量短连接可调小提速，过小可能连上后认证无应答"),
+            ProtocolParam.ofInt("ble.connectConcurrency", 1,
+                    "并发建连数：1 = 串行（默认，最稳）；2~4 = 多台同时建连，批量场景提速。"
+                            + "并发过高会让 BLE 栈撞车（发现服务/写 CCCD 冲突），需实机验证")));
 
     /** 全局唯一实例（声明在 CORE_SPECS 之后——构造函数依赖它已完成初始化） */
     private static final BleSettings INSTANCE = new BleSettings();

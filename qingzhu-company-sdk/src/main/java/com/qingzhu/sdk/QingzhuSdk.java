@@ -146,6 +146,16 @@ public final class QingzhuSdk {
         QSdk.getInstance().setMaxConnections(n);
     }
 
+    /** 同时执行建连流程的数量，范围 1–4，默认 1。 */
+    public static void setConnectConcurrency(int n) {
+        QSdk.getInstance().setConnectConcurrency(n);
+    }
+
+    /** 当前生效的并发建连数。 */
+    public static int getConnectConcurrency() {
+        return QSdk.getInstance().getConnectConcurrency();
+    }
+
     /** 同时传输数：1 = 串行，N = 最多 N 台同时传 */
     public static void setMaxTransfers(int n) {
         QSdk.getInstance().setMaxTransfers(n);
@@ -161,7 +171,7 @@ public final class QingzhuSdk {
         QSdk.getInstance().setMaxPendingIntents(n);
     }
 
-    /** 系统连接状态回调兜底超时，默认 20 秒，最小 5 秒 */
+    /** 系统连接状态回调兜底超时，默认 30 秒，最小 5 秒 */
     public static void setConnectCallbackTimeoutMs(long timeoutMs) {
         QSdk.getInstance().setConnectCallbackTimeoutMs(timeoutMs);
     }

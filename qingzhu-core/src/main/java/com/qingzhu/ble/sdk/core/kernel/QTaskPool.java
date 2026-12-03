@@ -21,6 +21,7 @@ import com.qingzhu.ble.sdk.core.device.QDevice;
 import com.qingzhu.ble.sdk.core.pool.ReconnectPolicy;
 import com.qingzhu.ble.sdk.core.settings.BleSettings;
 import com.qingzhu.ble.sdk.core.session.SessionRegistry;
+import com.qingzhu.ble.sdk.core.session.Session;
 
 import java.util.List;
 import java.util.Map;
@@ -424,12 +425,33 @@ public final class QTaskPool {
         cancelTimeout(intent);
         long timeoutMs = resolveCommandTimeoutMs(task, command);
         intent.effectiveTimeoutMs = timeoutMs;
+        // Publish zero as well so a disabled timeout cannot reuse a previous command's value.
+        writeEffectiveCommandTimeout(task, timeoutMs);
         if (timeoutMs <= 0L) {
             return;
         }
         Runnable timeoutTask = () -> onCommandTimeout(task, intent, generation, timeoutMs);
         intent.timeoutRunnable = timeoutTask;
         main.postDelayed(timeoutTask, timeoutMs);
+    }
+
+    /** 把本轮生效的命令超时写进 Session（协议插件的应答定时器读它，两级超时保持同一值） */
+    private void writeEffectiveCommandTimeout(TaskImpl task, long timeoutMs) {
+        try {
+            String mac = task.currentMac();
+            if (mac == null || mac.isEmpty()) {
+                mac = task.deviceMac();
+            }
+            if (mac == null || mac.isEmpty()) {
+                return;
+            }
+            Session session = SessionRegistry.get(mac);
+            if (session != null) {
+                session.put(com.qingzhu.ble.sdk.core.connect.SessionKeys.COMMAND_TIMEOUT_MS, timeoutMs);
+            }
+        } catch (Exception e) {
+            QLog.w(TAG, "写入命令超时到 Session 失败（忽略）: " + e.getMessage());
+        }
     }
 
     /**

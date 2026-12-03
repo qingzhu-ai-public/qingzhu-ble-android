@@ -25,6 +25,12 @@ public final class SessionKeys {
     public static final String CIPHER_KEY = "core.cipher.secretKey";
 
     /**
+     * 当前这条 SEND 命令的生效应答超时（毫秒）。由任务池在开始写入前写入，
+     * 带独立应答定时器的插件可读取此值，零表示当前命令未启用应答超时。
+     */
+    public static final String COMMAND_TIMEOUT_MS = "core.commandTimeoutMs";
+
+    /**
      * 认证成功后写入 Session 的流加密状态机（SingleCipherState）。真实协议的 nonce 用
      * 认证挑战随机数派生，且发送/接收必须共用同一个状态实例（counter 整条连接持续递增），
      * 所以只能在认证成功那一刻创建一次，不能每次收发时重建。

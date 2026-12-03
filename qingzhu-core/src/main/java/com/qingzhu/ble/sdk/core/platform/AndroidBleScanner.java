@@ -72,6 +72,11 @@ public final class AndroidBleScanner {
     private volatile ScanSettings explicitSettings;
     /** 是否处于"希望扫描"状态（start 与 stop 之间为 true，含蓝牙关闭期间） */
     private boolean scanning = false;
+    /**
+     * 建连窗口停放计数（&gt;0 = 系统扫描已为建连让路）。用计数而不是布尔：
+     * 多条建连路径（首次/整轮重试/自动重连）可能交错 suspend，必须成对恢复才不会「永远停着」。
+     */
+    private int suspendCount = 0;
     private boolean receiverRegistered = false;
     /** 最近的 startScan 时间戳（限流窗口判断用，仅主线程访问） */
     private final java.util.ArrayDeque<Long> recentStarts = new java.util.ArrayDeque<>();
@@ -260,31 +265,48 @@ public final class AndroidBleScanner {
         this.hardwareFilters = hardwareFilters;
         retryCount = 0;
         scanning = true;
+        suspendCount = 0;
         registerAdapterStateReceiver();
         registerScreenReceiver();
         startInternal();
     }
 
-    @SuppressLint("MissingPermission")
     private void startInternal() {
+        startInternal(false);
+    }
+
+    /**
+     * @param bypassGuards true = 建连停放后的恢复：跳过 stop→start 间隔保护（自家刚停的
+     *                     短暂 stopScan，竞态风险低），<b>但限流预算仍然生效</b>——
+     *                     连接池已按忙闲窗口合并停启次数（批量 N 台 1 对开关），正常批量
+     *                     一次恢复不会触发预算；保留这道闸，防止极端场景静默撞系统
+     *                     30s/5 次限流（超限扫描注册成功但永不投递，只能靠看门狗救回）。
+     */
+    @SuppressLint("MissingPermission")
+    private void startInternal(boolean bypassGuards) {
         if (!scanning) return;
-        // stop→start 间隔保护：距上次 stopScan 不足 STOP_START_GAP_MS 时，延迟到间隔满再启动。
-        // 覆盖所有路径（手动重扫 / 看门狗 / 周期刷新 / onScanFailed 自愈 / 蓝牙恢复），避免
-        // stopScan 异步落地未完成就 startScan，撞上「旧扫描未停」的竞态（ALREADY_STARTED / 注册成功但永不投递）。
-        long sinceStop = android.os.SystemClock.elapsedRealtime() - lastStopAt;
-        if (sinceStop < STOP_START_GAP_MS) {
-            long wait = STOP_START_GAP_MS - sinceStop;
-            QLog.d(TAG, "距上次 stopScan " + sinceStop + "ms，延迟 " + wait + "ms 再启动（避开 stop→start 竞态）");
-            main.postDelayed(this::startInternal, wait);
-            return;
+        // 建连停放期间不启动：恢复由 resume() 统一触发，避免看门狗/周期刷新把扫描抢跑起来
+        if (suspendCount > 0) return;
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (!bypassGuards) {
+            // stop→start 间隔保护：距上次 stopScan 不足 STOP_START_GAP_MS 时，延迟到间隔满再启动。
+            // 覆盖所有路径（手动重扫 / 看门狗 / 周期刷新 / onScanFailed 自愈 / 蓝牙恢复），避免
+            // stopScan 异步落地未完成就 startScan，撞上「旧扫描未停」的竞态（ALREADY_STARTED / 注册成功但永不投递）。
+            long sinceStop = now - lastStopAt;
+            if (sinceStop < STOP_START_GAP_MS) {
+                long wait = STOP_START_GAP_MS - sinceStop;
+                QLog.d(TAG, "距上次 stopScan " + sinceStop + "ms，延迟 " + wait + "ms 再启动（避开 stop→start 竞态）");
+                main.postDelayed(this::startInternal, wait);
+                return;
+            }
         }
         if (pendingRestartTask != null) {
             main.removeCallbacks(pendingRestartTask);
             pendingRestartTask = null;
         }
-        // 限流保护：30s 内 startScan 次数逼近系统上限时推迟启动。超限的 startScan 在多数 ROM 上
-        // 「注册成功但永不投递」且不回调 onScanFailed——这正是扫描静默死亡的主要诱因之一
-        long now = android.os.SystemClock.elapsedRealtime();
+        // 限流保护（所有路径一律生效，含建连恢复）：30s 内 startScan 次数逼近系统上限时推迟启动。
+        // 超限的 startScan 在多数 ROM 上「注册成功但永不投递」且不回调 onScanFailed——
+        // 这正是扫描静默死亡的主要诱因之一
         while (!recentStarts.isEmpty() && now - recentStarts.peekFirst() > START_WINDOW_MS) {
             recentStarts.pollFirst();
         }
@@ -474,11 +496,56 @@ public final class AndroidBleScanner {
     @SuppressLint("MissingPermission")
     public void stop() {
         scanning = false;
+        suspendCount = 0;
         unregisterAdapterStateReceiver();
         unregisterScreenReceiver();
         main.removeCallbacksAndMessages(null);
         pendingRestartTask = null;
         stopInternal();
+    }
+
+    // ---------------- 建连窗口扫描让路 ----------------
+
+    /**
+     * 建连窗口停放系统扫描（幂等，按计数配对 resume）。
+     *
+     * <p>背景：controller 的扫描与 LE create connection 共用射频窗口。持续 LOW_LATENCY 扫描
+     * + 周围广播密集时，connectGatt 之后要十几秒甚至几十秒才回调连接状态（实测 MI 8 上
+     * 20s 连接兜底超时后 34s 才收到 CONNECTED），上层据此判失败并立刻发起下一台，
+     * 系统侧排队越积越长——表现为「所有设备都卡在连接中」。
+     *
+     * <p>停放扫描让 controller 空出射频，连接通常 1~2 秒内建立；连接终态后 {@link #resume()}
+     * 立即恢复原配置续扫（不会丢设备快照）。
+     */
+    public void suspend() {
+        main.post(() -> {
+            suspendCount++;
+            if (suspendCount > 1 || !scanning) {
+                return;
+            }
+            QLog.d(TAG, "建连窗口：暂停系统扫描（连接终态后自动恢复）");
+            stopInternal();
+        });
+    }
+
+    /** 建连终态恢复扫描（与 {@link #suspend()} 成对；计数归零才真正重启） */
+    public void resume() {
+        main.post(() -> {
+            if (suspendCount == 0) {
+                return;
+            }
+            suspendCount--;
+            if (suspendCount > 0 || !scanning) {
+                return;
+            }
+            QLog.d(TAG, "建连结束：恢复系统扫描");
+            startInternal(true);
+        });
+    }
+
+    /** 当前是否处于建连停放（诊断用） */
+    public boolean isSuspended() {
+        return suspendCount > 0;
     }
 
     @SuppressLint("MissingPermission")

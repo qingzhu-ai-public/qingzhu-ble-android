@@ -29,18 +29,28 @@ import java.util.List;
 public final class ConnectionEngine {
 
     private static final String TAG = "ConnectionEngine";
-    /**
-     * onGattReady 钩子兜底超时：协议钩子（如 CMAC 认证等待设备应答）卡住时，
-     * 不能让整条连接流程永久挂起——否则连接池槽位被占死、上层永远收不到成功/失败回调
-     *（表现为 UI 一直"连接中"）。
-     */
-    private static final long ON_GATT_READY_TIMEOUT_MS = 15_000;
+    /** 整轮建连兜底时限中，为服务发现及系统回调预留的时间。 */
+    private static final long DISCOVERY_ALLOWANCE_MS = 15_000L;
     private static final java.util.concurrent.ScheduledExecutorService TIMER =
             java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
                 Thread t = new Thread(r, "qingzhu-gatt-ready-timeout");
                 t.setDaemon(true);
                 return t;
             });
+
+    /** 单轮建连的兜底时限，包含连接步骤、服务发现和协议初始化。 */
+    public long connectionRoundTimeoutMs(ProtocolPlugin plugin, List<ConnectStepSpec> steps) {
+        long timeout = DISCOVERY_ALLOWANCE_MS + plugin.gattReadyTimeoutMs();
+        if (steps == null || steps.isEmpty()) {
+            return timeout + AndroidGattClient.getConnectCallbackTimeoutMs();
+        }
+        for (ConnectStepSpec step : steps) {
+            RetryConfig retry = step.getRetryConfig();
+            int retries = retry.isRetryOnFail() ? retry.getMaxRetries() : 0;
+            timeout += (1L + retries) * retry.getTimeoutMs() + retries * retry.getRetryIntervalMs();
+        }
+        return timeout;
+    }
 
     /**
      * 自定义连接流程（协议覆写 connectSteps() 时走这里）：按顺序执行协议的连接步骤
@@ -114,6 +124,9 @@ public final class ConnectionEngine {
             ((AndroidGattClient) client).setRemoveBondOnDisconnect(plugin.removeBondOnDisconnect());
         }
         client.discoverServices((ok, code, msg) -> {
+            if (session.get(SessionKeys.GATT_CLIENT) != client) {
+                return; // 已经释放，不能继续执行协议初始化。
+            }
             if (!ok) {
                 if (finished.compareAndSet(false, true)) {
                     listener.onFailed(session, "DiscoverServices",
@@ -126,15 +139,16 @@ public final class ConnectionEngine {
             // 否则连接池槽位被占死、上层永远收不到 onConnected/onFailed（UI 一直"连接中"）
             final java.util.concurrent.atomic.AtomicReference<java.util.concurrent.ScheduledFuture<?>> timeoutRef =
                     new java.util.concurrent.atomic.AtomicReference<>();
+            long readyTimeoutMs = plugin.gattReadyTimeoutMs();
             timeoutRef.set(TIMER.schedule(() -> {
-                if (finished.compareAndSet(false, true)) {
-                    QLog.e(TAG, "[" + mac + "] onGattReady 超时（" + ON_GATT_READY_TIMEOUT_MS
+                if (session.get(SessionKeys.GATT_CLIENT) == client && finished.compareAndSet(false, true)) {
+                    QLog.e(TAG, "[" + mac + "] onGattReady 超时（" + readyTimeoutMs
                             + "ms 未完成），终止连接流程");
                     listener.onFailed(session, "onGattReady", ErrorCode.CONNECT_TIMEOUT,
-                            "连接就绪超时：" + (ON_GATT_READY_TIMEOUT_MS / 1000)
+                            "连接就绪超时：" + (readyTimeoutMs / 1000)
                                     + "s 内未完成（协议钩子未响应，请检查设备状态）");
                 }
-            }, ON_GATT_READY_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS));
+            }, readyTimeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS));
             plugin.onGattReady(session, client, new GattReadyCallback() {
                 @Override
                 public void onReady() {

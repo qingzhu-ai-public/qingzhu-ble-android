@@ -23,6 +23,8 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.fragment.app.Fragment
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -133,6 +135,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContentView(R.layout.activity_main)
+        applyWindowInsets()
 
         bindViews()
         setupTabs()
@@ -154,6 +157,19 @@ class MainActivity : AppCompatActivity() {
 
         if (ensurePermissions()) {
             startAll()
+        }
+    }
+
+    /**
+     * Android 15（targetSdk 35）起强制 edge-to-edge：页面会绘制到状态栏/导航栏下面，
+     * 表现为顶部标题顶到状态栏、底部 Tab 被手势条压住。这里统一留出系统栏 insets。
+     */
+    private fun applyWindowInsets() {
+        val root = findViewById<View>(android.R.id.content)
+        ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
         }
     }
 

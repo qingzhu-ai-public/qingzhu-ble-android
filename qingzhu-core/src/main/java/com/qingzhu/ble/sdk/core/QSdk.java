@@ -258,6 +258,18 @@ public final class QSdk {
         adapter.setConcurrency(n);
     }
 
+    /** 并发建连数：1 = 串行（默认，最稳）；2~4 = 多台同时建连提速 */
+    public void setConnectConcurrency(int n) {
+        ensureInit();
+        adapter.setConnectConcurrency(n);
+    }
+
+    /** 当前生效的并发建连数 */
+    public int getConnectConcurrency() {
+        ensureInit();
+        return adapter.getConnectConcurrency();
+    }
+
     /** 同时传输数：1 = 串行，N = 最多 N 台同时传 */
     public void setMaxTransfers(int n) {
         ensureInit();

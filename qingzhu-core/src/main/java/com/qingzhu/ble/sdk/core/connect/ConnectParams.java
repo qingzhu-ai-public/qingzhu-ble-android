@@ -65,6 +65,14 @@ public final class ConnectParams {
         return v instanceof Boolean ? (Boolean) v : defaultValue;
     }
 
+    /** 把自定义参数复制进 Session（key 加 "param." 前缀，与 ProtocolParams.copyInto 同约定），
+     *  协议插件 beforeConnect 通过 session.get("param.<key>") 读取。 */
+    public void copyInto(com.qingzhu.ble.sdk.core.session.Session session) {
+        for (Map.Entry<String, Object> e : extras.entrySet()) {
+            session.put("param." + e.getKey(), e.getValue());
+        }
+    }
+
     public int getInt(String key, int defaultValue) {
         Object v = extras.get(key);
         return v instanceof Number ? ((Number) v).intValue() : defaultValue;

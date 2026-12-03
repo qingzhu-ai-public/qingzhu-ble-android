@@ -182,10 +182,10 @@ public final class AndroidGattClient implements GattClient, NativeGatt {
     private static final long NOTIFY_RETRY_DELAY_MS = 300;
     /**
      * connectGatt 后等待 onConnectionStateChange 的兜底超时。Android BLE 栈偶发不回调连接状态，
-     * 不兜底的话上游（连接池建连闸门）会一直等到闸门超时（30s）才放行——表现为
+     * 不兜底的话上游（连接池建连闸门）会一直等到闸门超时才放行——表现为
      * "一台设备卡住，后面所有设备的建连都被堵着"。
      */
-    private static final long DEFAULT_CONNECT_CALLBACK_TIMEOUT_MS = 20_000L;
+    private static final long DEFAULT_CONNECT_CALLBACK_TIMEOUT_MS = 30_000L;
     private static volatile long connectCallbackTimeoutMs = DEFAULT_CONNECT_CALLBACK_TIMEOUT_MS;
     private static final String UUID_SUFFIX = "-0000-1000-8000-00805f9b34fb";
 
@@ -452,7 +452,7 @@ public final class AndroidGattClient implements GattClient, NativeGatt {
                         MAIN.removeCallbacks(connectTimeoutTask);
                         callback.onConnected();
                     } else {
-                        // 连接阶段早已判定失败（15s 兜底超时）后系统才回调连上：上层已放弃这条连接，
+                        // 连接阶段已经超时后系统才回调连上：上层已放弃这条连接，
                         // 没人会再管它——不立即关掉就泄漏成"系统层已连接"，从机认为已连接而不再广播
                         QLog.w(TAG, "[native] 连接已判超时失败后才连上，立即关闭这条迟到的链路 address="
                                 + g.getDevice().getAddress());
@@ -586,7 +586,7 @@ public final class AndroidGattClient implements GattClient, NativeGatt {
                     // 提升连接优先级已挪到「连接就绪后延迟执行」（见 requestHighPriorityDelayed）：
                     // 此处立即请求会触发连接参数更新，撞上随后的发现服务/MTU/认证流程导致链路断
                     if (connectTimeout == null) {
-                        // 连接阶段已定论（15s 兜底超时已触发、complete/closeGatt 已把 connectTimeout 置 null）
+                        // 连接阶段已定论（超时、complete 或 closeGatt 已把 connectTimeout 置 null）
                         // 之后才收到 CONNECTED：这是"迟到链路"——连接其实已在系统层建立，但上层早已放弃、
                         // 不会再管它。不立即关掉就泄漏成"系统层已连接"（client_if/白名单/conn_id 残留），
                         // 从机认为已连接而不再响应新连接——表现为"连一次超时后一直连不上，重启 App 才恢复"。
@@ -691,7 +691,7 @@ public final class AndroidGattClient implements GattClient, NativeGatt {
             return;
         }
         // 兜底超时：connectGatt 已发起、但系统迟迟不回调 onConnectionStateChange（Android 已知问题）。
-        // 不兜底的话，连接池的建连闸门会被这一台堵到闸门超时（30s），后面所有设备都连不上。
+        // 不兜底的话，连接池的建连闸门会被这一台堵到闸门超时，后面设备都要排队。
         final Runnable timeout = () -> {
             QLog.e(TAG, "connectGatt 后 " + getConnectCallbackTimeoutMs()
                     + "ms 未收到连接状态回调，判定连接失败 address=" + address);
@@ -730,6 +730,10 @@ public final class AndroidGattClient implements GattClient, NativeGatt {
     @Override
     @SuppressLint("MissingPermission")
     public void requestMtu(int size, GattCallback callback) {
+        if (closing.get()) {
+            callback.onResult(false, ErrorCode.CONNECTION_LOST, "连接已释放");
+            return;
+        }
         QLog.d(TAG, "requestMtu(" + size + ")");
         if (gatt == null) {
             QLog.e(TAG, "requestMtu 失败：gatt 为 null（连接已释放或尚未建立）");
@@ -773,6 +777,10 @@ public final class AndroidGattClient implements GattClient, NativeGatt {
     @SuppressLint("MissingPermission")
     private void configureNotification(String serviceUuid, String characteristicUuid, boolean enable,
                                        byte[] cccdValue, GattCallback callback, int attemptsLeft) {
+        if (closing.get()) {
+            callback.onResult(false, ErrorCode.CONNECTION_LOST, "连接已释放");
+            return;
+        }
         QLog.d(TAG, "configureNotification service=" + serviceUuid + " char=" + characteristicUuid
                 + " enable=" + enable + " cccd=0x" + String.format("%02X", cccdValue[0])
                 + " attemptsLeft=" + attemptsLeft);
@@ -991,6 +999,17 @@ public final class AndroidGattClient implements GattClient, NativeGatt {
                 }
             }
         };
+        // 大块传输前再拉一次高优先级连接参数：连接建立时那次请求常被设备回绝（间隔停在 38≈47.5ms），
+        // 大图要传几秒后才自己降下来。这里在开传前补一次请求（不阻塞发送——实测等待生效并不提速，
+        // 反而白搭 200ms/台）。
+        if (totalBytes >= 8192 && gatt != null) {
+            try {
+                gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH);
+                QLog.d(TAG, "writeBulk 前请求高优先级 totalBytes=" + totalBytes);
+            } catch (Exception e) {
+                QLog.w(TAG, "writeBulk 前请求高优先级失败（忽略）: " + e.getMessage());
+            }
+        }
         pump[0].run();
     }
 
@@ -1103,11 +1122,22 @@ public final class AndroidGattClient implements GattClient, NativeGatt {
                 QLog.w(TAG, "disconnect 异常（忽略，3s 兜底仍会 close）: " + e.getMessage());
             }
         });
+        final long fallbackMs = disconnectFallbackMs();
         disconnectFallback = () -> {
-            QLog.w(TAG, "【断开】", "断开回调 3s 未到达，强制 close address=" + address);
+            QLog.w(TAG, "【断开】", "断开回调 " + fallbackMs + "ms 未到达，强制 close address=" + address);
             closeGatt(g);
         };
-        MAIN.postDelayed(disconnectFallback, 3000);
+        MAIN.postDelayed(disconnectFallback, fallbackMs);
+    }
+
+    /** 断开回调兜底超时（ble.disconnectFallbackMs，默认 3000ms）：回调不来时强制 close，避免白等 */
+    private static long disconnectFallbackMs() {
+        try {
+            long v = BleSettings.get().getLong("ble.disconnectFallbackMs");
+            return v > 0 ? v : 3000L;
+        } catch (Throwable t) {
+            return 3000L;
+        }
     }
 
     /** 关闭并彻底释放一个 GATT 连接（清缓存 + close），重复调用安全；完成后触发 closedNotify */

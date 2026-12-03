@@ -63,6 +63,11 @@ public interface ProtocolPlugin {
         callback.onReady();
     }
 
+    /** 服务发现完成后，等待协议初始化就绪的最长时间。 */
+    default long gattReadyTimeoutMs() {
+        return 30_000L;
+    }
+
     /**
      * 心跳指令（长连接保活）：返回一条<b>轻量、无副作用</b>的查询指令，设备收到后应回复。
      * core 在「连接保持」场景下，空闲超时（{@code heartbeat.idleIntervalMs}）时周期发这条指令

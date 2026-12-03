@@ -14,10 +14,12 @@ import com.qingzhu.ble.sdk.core.protocol.ProtocolRegistry;
 import com.qingzhu.ble.sdk.core.protocol.ProtocolType;
 import com.qingzhu.ble.sdk.core.session.Session;
 import com.qingzhu.ble.sdk.core.session.SessionRegistry;
+import com.qingzhu.ble.sdk.core.settings.AddressFreshnessPolicy;
 
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.Semaphore;
 
 /**
  * 连接槎位调度器，语义对齐 ThreadPoolExecutor：core/max 决定同时能有几个连接活跃，
@@ -68,8 +70,9 @@ public final class ConnectionPool {
     private final ConcurrentHashMap<String, String> activeMacByStableId = new ConcurrentHashMap<>();
     /** 已连接完成的设备（stableId 集合）：再次调用 connect 时幂等返回成功，不重复连接 */
     private final java.util.Set<String> connectedStableIds = java.util.concurrent.ConcurrentHashMap.newKeySet();
-    /** 已建立的连接对应的原始请求（stableId -> request）：意外断开时据此发起自动重连 */
+    /** 设备当前的连接请求，从排队、等待广播到建连和重试均需要核对请求身份。 */
     private final ConcurrentHashMap<String, ConnectRequest> activeRequestByStableId = new ConcurrentHashMap<>();
+    private final Object requestLock = new Object();
     /** 自动重连策略登记（stableId -> policy）：意外断开时读取；用户主动断开时移除（取消未发起的重连） */
     private final ConcurrentHashMap<String, ReconnectPolicy> policyByStableId = new ConcurrentHashMap<>();
     /** mac -> stableId 反查（意外断开后 session 已清，用户主动 release(mac) 时仍要能撤销重连登记） */
@@ -80,16 +83,31 @@ public final class ConnectionPool {
      */
     private final ConcurrentHashMap<String, java.util.List<PoolConnectListener>> mergedListenersByStableId = new ConcurrentHashMap<>();
     /** 等设备重新广播的最长时间：超时则判定设备不在广播范围内 */
-    private static final long WAIT_SCAN_TIMEOUT_MS = 15_000;
-    /**
-     * 地址新鲜度阈值：连接前要求设备在这么长时间内被扫到过，否则算"地址过期"，等重新广播。
-     * 对齐 ScanConfig.DEFAULT_LEAVE_RANGE_MS（30s）——设备走远/息屏超过这个时间，缓存里的旧地址即失效。
-     */
-    private static final long ADDR_FRESHNESS_MS = 30_000;
+    private static final long WAIT_SCAN_TIMEOUT_MS = 30_000;
     /** 连接流程整轮尝试的默认总次数（首次 + 重试）：失败后从头重试 1 次 */
     private static final int DEFAULT_MAX_CONNECT_ATTEMPTS = 2;
     private final RejectionPolicy rejectionPolicy;
     private final ConnectionEngine connectionEngine = new ConnectionEngine();
+    /** 建连窗口让路动作（平台适配层注入；未注入 = 建连期间不干预扫描） */
+    private volatile Runnable scanSuspendAction;
+    private volatile Runnable scanResumeAction;
+
+    // ---- 建连忙闲窗口（扫描让路的批量合并） ----
+    // 旧机制按「每台建连」停扫/恢复：批量串行建连时每台一对 stopScan+startScan，
+    // 30s 内超过系统 5 次限流阈值（Android 7+），扫描被静默拒绝——注册成功但永不投递，
+    // 看门狗要 30s+ 才能救回，期间批量流程「轮询扫描缓存」拿不到任何广播。
+    // 新机制按「连接池忙闲」合并：忙（有等待/在途的建连请求）= 停扫一次并撑住；
+    // 闲满宽限期（没有新请求跟上）= 恢复一次。批量 N 台从 N 对开关压到 1 对，
+    // 中途追加任务只要在宽限期内跟上，窗口自动延长——不需要上层的「批量」语义。
+    /** 建连闸门内的在途请求计数（acquireSlot 任务起止配对增减） */
+    private final java.util.concurrent.atomic.AtomicInteger gateInFlight =
+            new java.util.concurrent.atomic.AtomicInteger();
+    /** 扫描让路窗口状态与宽限定时器（gate 线程 / 调用方线程 / settle 线程都会进来） */
+    private final Object scanGateLock = new Object();
+    private boolean scanSuspendedByPool = false;
+    private java.util.concurrent.ScheduledFuture<?> scanResumeFuture = null;
+    /** 闲下多久才恢复扫描：吸收「上一台刚终态、下一台马上进来」的空档与中途追加任务 */
+    private static final long SCAN_RESUME_GRACE_MS = 3_000;
 
     /**
      * 释放完成后的"从机复位等待"：主机侧 GATT 关闭 ≠ 从机已复位。断开后立刻重连，
@@ -97,6 +115,16 @@ public final class ConnectionPool {
      * 释放完成后再等这一小段时间才执行（排队的/新来的）连接，期间新请求照常排队。
      */
     private static final long RELEASE_SETTLE_MS = 1000;
+    /** 可配置的从机复位等待（ble.releaseSettleMs）：批量短连接场景每台都等 1s 太奢侈 */
+    private static long releaseSettleMs() {
+        try {
+            long v = com.qingzhu.ble.sdk.core.settings.BleSettings.get()
+                    .getLong("ble.releaseSettleMs");
+            return v > 0 ? v : RELEASE_SETTLE_MS;
+        } catch (Throwable t) {
+            return RELEASE_SETTLE_MS;
+        }
+    }
     /** 连接失败后的退避：1 轮 2 秒、2 轮 4 秒、3 轮以上最多 6 秒，避免连续踩同一个不可连接窗口 */
     private static final long RETRY_BASE_DELAY_MS = 2_000L;
     private static final long RETRY_MAX_DELAY_MS = 6_000L;
@@ -108,28 +136,40 @@ public final class ConnectionPool {
             });
 
     /**
-     * 建连闸门（单线程）：<b>无论多少台设备同时发起连接，建连阶段
-     *（connectGatt → discoverServices → onGattReady/认证）都一个一个按 FIFO 顺序执行</b>。
-     *
-     * <p>并发建连会让 Android BLE 栈撞车（多台同时写 CCCD 返回 GATT_INVALID_HANDLE、
-     * 认证应答丢失等）；这里是"同时几台在建连"的唯一闸门——连上之后的业务操作仍并发，
-     * 并发容量（maxPoolSize）控制的仍是"同时保有几台连接"。
-     *
-     * <p>放在池里而不是门面/任务池：无论从哪个入口（单台 connect / 多台 connect / config）
-     * 进来，都经过这里，全局串行。
+     * 建连线程池按许可数推进 connectGatt、服务发现和协议初始化。默认串行建连，
+     * 已连接设备可继续并行传输。maxPoolSize 单独限制同时保有的连接数。
      */
     private final java.util.concurrent.ExecutorService connectGate =
-            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+            java.util.concurrent.Executors.newFixedThreadPool(MAX_CONNECT_CONCURRENCY, r -> {
                 Thread t = new Thread(r, "qingzhu-connect-gate");
                 t.setDaemon(true);
                 return t;
             });
-    /** 建连闸门等待单台建连终态的兜底超时（正常由 onConnected/onFailed 放行） */
-    private static final long CONNECT_GATE_TIMEOUT_MS = 30_000;
+    /** 建连并发上限（线程池容量）；实际并发由 connectConcurrency 经信号量控制 */
+    private static final int MAX_CONNECT_CONCURRENCY = 4;
+    /** 实际允许的并发建连数（默认 1 = 串行；批量场景可调到 2~3 提速） */
+    private volatile int connectConcurrency = 1;
+    /** 并发建连许可：doAcquireSlot 进入时取、建连终态放行时释放 */
+    private final ConnectPermits connectPermits = new ConnectPermits();
+
+    private static final class ConnectPermits extends Semaphore {
+        private ConnectPermits() {
+            super(1, true);
+        }
+
+        private void resize(int delta) {
+            if (delta > 0) {
+                release(delta);
+            } else {
+                // Permit debt drains as existing attempts finish, before new attempts may enter.
+                reducePermits(-delta);
+            }
+        }
+    }
     /**
      * 正在占用建连闸门的放行信号（mac -> latch）。
      * 建连途中被主动释放（页面退出 / 任务删除）时，连接流程不会再回调 onConnected/onFailed，
-     * 如果不在这里放行，闸门会被这台已取消的设备占满 {@link #CONNECT_GATE_TIMEOUT_MS}，
+     * 如果不在这里放行，闸门会等到当前协议的整轮建连超时，
      * 期间所有设备的新连接全部排队。
      */
     private final ConcurrentHashMap<String, java.util.concurrent.CountDownLatch> gateLatchByMac =
@@ -227,58 +267,127 @@ public final class ConnectionPool {
                 + " reconnect=" + reconnectPolicy
                 + " active=" + activeSessions.size() + "/" + maxPoolSize);
 
-        // 状态 1：同一台设备（按 stableId 判定，换址后的重复调用也算同一台）已在连接中/已连接 → 幂等合并
-        String activeMac = activeMacByStableId.get(stableId);
-        if (activeMac != null) {
-            Session session = activeSessions.get(activeMac);
-            if (session != null) {
-                if (connectedStableIds.contains(stableId)) {
-                    // 已连接：幂等返回成功（复用现有连接，不重复连接）
-                    QLog.d(TAG, "设备已连接，幂等返回成功（不重复连接）stableId=" + stableId);
-                    listener.onConnected(session);
-                } else {
-                    // 连接进行中：合并回调——连接结果出来时所有调用方一起收到，只连一次
-                    QLog.d(TAG, "设备连接进行中，合并到同一连接的回调 stableId=" + stableId);
-                    mergedListenersByStableId
-                            .computeIfAbsent(stableId, k -> new java.util.concurrent.CopyOnWriteArrayList<>())
-                            .add(listener);
+        synchronized (requestLock) {
+            // 状态 1：同一台设备（按 stableId 判定，换址后的重复调用也算同一台）已在连接中/已连接 → 幂等合并
+            String activeMac = activeMacByStableId.get(stableId);
+            if (activeMac != null) {
+                Session session = activeSessions.get(activeMac);
+                if (session != null) {
+                    if (connectedStableIds.contains(stableId)) {
+                        // 已连接：幂等返回成功（复用现有连接，不重复连接）
+                        QLog.d(TAG, "设备已连接，幂等返回成功（不重复连接）stableId=" + stableId);
+                        listener.onConnected(session);
+                    } else {
+                        // 连接进行中：合并回调——连接结果出来时所有调用方一起收到，只连一次
+                        QLog.d(TAG, "设备连接进行中，合并到同一连接的回调 stableId=" + stableId);
+                        mergedListenersByStableId
+                                .computeIfAbsent(stableId, k -> new java.util.concurrent.CopyOnWriteArrayList<>())
+                                .add(listener);
+                    }
+                    return;
                 }
+            }
+            // 状态 2：释放中 → 排队（同一设备重复点击只保留最后一次），GATT 完全关闭后自动连接
+            if (releasingStableIds.contains(stableId)) {
+                ConnectRequest request = new ConnectRequest(device, listener, reconnectPolicy, params, connectParams, maxConnectAttempts);
+                trackRequest(request);
+                pendingByStableId.put(stableId, request);
+                QLog.d(TAG, "设备释放中，连接请求已排队 stableId=" + stableId + "（GATT 完全关闭后自动连接）");
+                evaluateScanGate(); // 排队请求也是建连工作：撑住忙窗口
                 return;
             }
-        }
-        // 状态 2：释放中 → 排队（同一设备重复点击只保留最后一次），GATT 完全关闭后自动连接
-        if (releasingStableIds.contains(stableId)) {
-            pendingByStableId.put(stableId, new ConnectRequest(device, listener, reconnectPolicy, params, connectParams, maxConnectAttempts));
-            QLog.d(TAG, "设备释放中，连接请求已排队 stableId=" + stableId + "（GATT 完全关闭后自动连接）");
-            return;
-        }
-        // 状态 3：池满 → 立即失败（failFast）或全局等待队列（同设备去重：保留最新请求）
-        if (activeSessions.size() >= maxPoolSize) {
-            if (failFastWhenFull) {
-                QLog.w(TAG, "连接池已满，立即失败 mac=" + mac + "（当前 " + activeSessions.size() + "/" + maxPoolSize + "）");
-                listener.onFailed(mac, com.qingzhu.ble.sdk.core.common.ErrorCode.POOL_FULL_REJECTED,
-                        "已达到最大连接上限（" + activeSessions.size() + "/" + maxPoolSize + "）");
+            // 状态 3：池满 → 立即失败（failFast）或全局等待队列（同设备去重：保留最新请求）
+            if (activeSessions.size() >= maxPoolSize) {
+                if (failFastWhenFull) {
+                    QLog.w(TAG, "连接池已满，立即失败 mac=" + mac + "（当前 " + activeSessions.size() + "/" + maxPoolSize + "）");
+                    listener.onFailed(mac, com.qingzhu.ble.sdk.core.common.ErrorCode.POOL_FULL_REJECTED,
+                            "已达到最大连接上限（" + activeSessions.size() + "/" + maxPoolSize + "）");
+                    return;
+                }
+                QLog.w(TAG, "连接池已满，mac=" + mac + " 进入等待队列");
+                ConnectRequest req = new ConnectRequest(device, listener, reconnectPolicy, params, connectParams, maxConnectAttempts);
+                trackRequest(req);
+                waitingQueue.removeIf(r -> r.getDevice().getStableId().equals(stableId));
+                if (!waitingQueue.offer(req)) {
+                    activeRequestByStableId.remove(stableId, req);
+                    QLog.e(TAG, "等待队列也已满，直接拒绝 mac=" + mac);
+                    rejectionPolicy.onRejected(req);
+                }
+                evaluateScanGate(); // 等待队列非空 = 忙：停扫窗口覆盖整个批量过程
                 return;
             }
-            QLog.w(TAG, "连接池已满，mac=" + mac + " 进入等待队列");
-            ConnectRequest req = new ConnectRequest(device, listener, reconnectPolicy, params, connectParams, maxConnectAttempts);
-            waitingQueue.removeIf(r -> r.getDevice().getStableId().equals(stableId));
-            if (!waitingQueue.offer(req)) {
-                QLog.e(TAG, "等待队列也已满，直接拒绝 mac=" + mac);
-                rejectionPolicy.onRejected(req);
-            }
-            return;
+            // 统一入口：扫描缓存里有该设备的新鲜记录就直接连，没有则等设备重新被扫到再连
+            ConnectRequest request = new ConnectRequest(device, listener, reconnectPolicy, params, connectParams, maxConnectAttempts);
+            trackRequest(request);
+            executeConnect(request);
         }
-        // 统一入口：扫描缓存里有该设备的新鲜记录就直接连，没有则等设备重新被扫到再连
-        executeConnect(new ConnectRequest(device, listener, reconnectPolicy, params, connectParams, maxConnectAttempts));
     }
 
-    /** 把请求交给建连闸门串行执行（同一时刻只有一台在建连） */
+    private void trackRequest(ConnectRequest request) {
+        String stableId = request.getDevice().getStableId();
+        activeRequestByStableId.put(stableId, request);
+        stableIdByMac.put(request.getMac(), stableId);
+    }
+
+    private boolean isCurrentRequest(ConnectRequest request) {
+        return activeRequestByStableId.get(request.getDevice().getStableId()) == request;
+    }
+
+    /**
+     * 把请求交给建连闸门执行：同一时刻最多 {@link #connectConcurrency} 台在建连。
+     *
+     * <p>默认 1（串行）最稳——Android BLE 栈并发建连容易撞车（CCCD 写返回
+     * GATT_INVALID_HANDLE、认证应答串台）。批量场景可调到 2~3 提速，需实机验证。
+     */
     private void acquireSlot(ConnectRequest request, QDevice device) {
-        connectGate.execute(() -> doAcquireSlot(request, device));
+        connectGate.execute(() -> {
+            try {
+                connectPermits.acquire();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                request.getListener().onFailed(device.getMac(),
+                        com.qingzhu.ble.sdk.core.common.ErrorCode.INTERNAL_ERROR, "建连被中断");
+                return;
+            }
+            gateInFlight.incrementAndGet();
+            evaluateScanGate(); // 忙窗口开启：停扫一次（批量中后续建连共享这个窗口）
+            try {
+                doAcquireSlot(request, device);
+            } finally {
+                connectPermits.release();
+                gateInFlight.decrementAndGet();
+                evaluateScanGate(); // 在途归零且无排队 → 起宽限定时器，期满恢复扫描
+            }
+        });
+    }
+
+    /**
+     * 并发建连数（1 = 串行，默认；2~4 = 并行提速）。
+     * 增大立即生效；减小不阻塞调用线程，等正在建连的结束、许可自然收敛。
+     */
+    public void setConnectConcurrency(int n) {
+        int target = Math.max(1, Math.min(MAX_CONNECT_CONCURRENCY, n));
+        synchronized (this) {
+            int current = connectConcurrency;
+            if (target == current) {
+                return;
+            }
+            connectPermits.resize(target - current);
+            connectConcurrency = target;
+            QLog.i(TAG, "并发建连数调整为 " + target + (target > current
+                    ? "（放行 " + (target - current) + " 个许可）" : "（等待在途建连结束后收敛）"));
+        }
+    }
+
+    /** 当前生效的并发建连数 */
+    public int getConnectConcurrency() {
+        return connectConcurrency;
     }
 
     private void doAcquireSlot(ConnectRequest request, QDevice device) {
+        if (!isCurrentRequest(request)) {
+            return;
+        }
         PoolConnectListener listener = request.getListener();
         String mac = device.getMac();
         String stableId = device.getStableId();
@@ -309,19 +418,9 @@ public final class ConnectionPool {
             } else if (existing != request) {
                 // 释放期间已有更新的排队请求（取最后一次），这个旧请求被取代：必须回调失败，避免调用方悬挂
                 QLog.d(TAG, "设备释放中，闸门内的旧连接请求被更新的排队请求取代 stableId=" + stableId);
+                activeRequestByStableId.remove(stableId, request);
                 listener.onFailed(mac, com.qingzhu.ble.sdk.core.common.ErrorCode.INTERNAL_ERROR,
                         "连接请求已被新的请求取代");
-            }
-            return;
-        }
-
-        // 二次池满检查：requestConnect 的检查在闸门外，多个请求可能同时看到"池没满"而全部放行。
-        // 闸门是串行的，这里是"最后一关"——池满则转排队，避免并发建连把槽位冲爆（突破 maxPoolSize）。
-        if (activeSessions.size() >= maxPoolSize) {
-            QLog.w(TAG, "闸门内二次检查：连接池已满，mac=" + mac + " 转入等待队列");
-            waitingQueue.removeIf(r -> r.getDevice().getStableId().equals(stableId));
-            if (!waitingQueue.offer(request)) {
-                rejectionPolicy.onRejected(request);
             }
             return;
         }
@@ -329,51 +428,75 @@ public final class ConnectionPool {
         ProtocolType type = device.getProtocolType();
         ProtocolPlugin plugin = ProtocolRegistry.get(type);
         if (plugin == null) {
+            activeRequestByStableId.remove(stableId, request);
             QLog.e(TAG, "acquireSlot 失败：协议未注册 type=" + type
                     + "（请检查 App 启动时是否调用了 QingzhuBle.registerProtocol）");
             listener.onFailed(mac, com.qingzhu.ble.sdk.core.common.ErrorCode.PROTOCOL_NOT_FOUND, "协议未注册: " + type);
             return;
         }
-        Session session = SessionRegistry.getOrCreate(mac, type);
-        int copied = device.copyMetadataInto(session);
-        // 公司 SDK 定制的协议参数复制进 Session（key 加 "param." 前缀），协议步骤/Filter 读取
-        if (request.getParams() != null) {
-            request.getParams().copyInto(session);
+        Session session;
+        int copied;
+        final java.util.concurrent.CountDownLatch established = new java.util.concurrent.CountDownLatch(1);
+        synchronized (requestLock) {
+            if (!isCurrentRequest(request)) {
+                return;
+            }
+            // 多个建连线程可能同时抵达这里，容量检查和占用槽位需要在同一把锁内。
+            if (activeSessions.size() >= maxPoolSize) {
+                QLog.w(TAG, "闸门内二次检查：连接池已满，mac=" + mac + " 转入等待队列");
+                waitingQueue.removeIf(r -> r.getDevice().getStableId().equals(stableId));
+                if (!waitingQueue.offer(request)) {
+                    activeRequestByStableId.remove(stableId, request);
+                    rejectionPolicy.onRejected(request);
+                }
+                return;
+            }
+            session = SessionRegistry.getOrCreate(mac, type);
+            copied = device.copyMetadataInto(session);
+            if (request.getParams() != null) {
+                request.getParams().copyInto(session);
+            }
+            if (request.getConnectParams() != null) {
+                request.getConnectParams().copyInto(session);
+            }
+            session.put(SessionKeys.STABLE_ID, stableId);
+            activeSessions.put(mac, session);
+            activeMacByStableId.put(stableId, mac);
+            stableIdByMac.put(mac, stableId);
+            gateLatchByMac.put(mac, established);
         }
-        // 记录稳定标识：断开释放时据此清理 ScanCache 里的地址数据
-        session.put(SessionKeys.STABLE_ID, stableId);
-        activeSessions.put(mac, session);
-        activeMacByStableId.put(stableId, mac);
         java.util.List<com.qingzhu.ble.sdk.core.connect.ConnectStepSpec> steps = plugin.connectSteps();
         QLog.d(TAG, "acquireSlot 成功，开始跑连接流程 mac=" + mac
                 + " 连接流程=" + (steps != null && !steps.isEmpty() ? "自定义" + steps.size() + "步" : "默认流程")
                 + " 从Device复制了" + copied + "条metadata进Session");
 
-        // 建连闸门放行信号：本台建连到终态（成功/失败）后，下一台才能开始建连
-        final java.util.concurrent.CountDownLatch established = new java.util.concurrent.CountDownLatch(1);
-        gateLatchByMac.put(mac, established);
+        java.util.concurrent.atomic.AtomicBoolean roundFinished = new java.util.concurrent.atomic.AtomicBoolean();
         ConnectListener connectListener = new ConnectListener() {
             @Override
             public void onConnected(Session s) {
-                QLog.i(TAG, "连接成功 mac=" + mac);
-                connectedStableIds.add(stableId);
-                request.resetReconnectAttempts(); // 重连成功也重置计数（新一轮意外断开重新计）
-                activeRequestByStableId.put(stableId, request);
-                policyByStableId.put(stableId, request.getReconnectPolicy());
-                stableIdByMac.put(mac, stableId);
-                // 注册意外断开监听：连接建立后设备悄悄掉了，连接池据此感知并驱动自动重连
-                GattClient client = s.get(SessionKeys.GATT_CLIENT);
-                if (client != null) {
-                    client.setUnexpectedCloseListener(() -> onUnexpectedDisconnect(stableId, mac));
-                    // 认证完成后（onGattReady 已过）才提优先级：连接参数更新窗口不再撞上 discoverServices/MTU/认证，
-                    // 对齐旧 SDK 时序（连接成功瞬间不 requestHighPriority，认证完成后再延迟 100ms 提优先级）。
-                    // 立即提优先级会导致 HCI LE Connection Update 撞上认证写帧 → 链路断/超时（部分设备第二次连接尤其明显）。
-                    client.requestHighPriorityDelayed();
+                synchronized (requestLock) {
+                    if (!isCurrentRequest(request) || activeSessions.get(mac) != s) {
+                        established.countDown();
+                        return;
+                    }
+                    if (!roundFinished.compareAndSet(false, true)) {
+                        return;
+                    }
+                    QLog.i(TAG, "连接成功 mac=" + mac);
+                    connectedStableIds.add(stableId);
+                    request.resetReconnectAttempts();
+                    policyByStableId.put(stableId, request.getReconnectPolicy());
+                    GattClient client = s.get(SessionKeys.GATT_CLIENT);
+                    if (client != null) {
+                        client.setUnexpectedCloseListener(() -> onUnexpectedDisconnect(stableId, mac));
+                        // 等认证完成后再提优先级，避免连接参数更新与建连操作冲突。
+                        client.requestHighPriorityDelayed();
+                    }
+                    com.qingzhu.ble.sdk.core.connect.HeartbeatManager.get().start(mac, stableId, s);
                 }
-                // 状态就绪后放行建连闸门（外部回调可能耗时，放在放行之后）
+                // 状态就绪后放行建连闸门（外部回调可能耗时，放在放行之后）。
+                // 扫描恢复不再按每台终态触发：由忙闲窗口统一管（宽限期无新请求才恢复）
                 established.countDown();
-                // 长连接保活：协议声明了心跳指令才启动（未声明/关闭时静默，无开销）
-                com.qingzhu.ble.sdk.core.connect.HeartbeatManager.get().start(mac, stableId, s);
                 // 首个调用方 + 合并进来的所有调用方，收到同一个连接结果
                 listener.onConnected(s);
                 notifyMergedListeners(stableId, merged -> merged.onConnected(s));
@@ -381,7 +504,13 @@ public final class ConnectionPool {
 
             @Override
             public void onFailed(Session s, String failedStep, int errorCode, String message) {
+                if (!roundFinished.compareAndSet(false, true)) {
+                    return;
+                }
                 try {
+                    if (!isCurrentRequest(request) || activeSessions.get(mac) != s) {
+                        return;
+                    }
                     QLog.e(TAG, "连接失败 mac=" + mac + " 步骤=" + failedStep
                             + " errorCode=" + errorCode + " message=" + message);
                     String failMsg = "步骤[" + failedStep + "]失败: " + message;
@@ -390,38 +519,61 @@ public final class ConnectionPool {
                     if (attempt < request.getMaxConnectAttempts()) {
                         QLog.w(TAG, "连接失败，整轮重试 " + attempt + "/" + request.getMaxConnectAttempts()
                                 + " stableId=" + stableId + "（" + failMsg + "）");
-                        retryRound(s, request, mac, stableId, attempt);
+                        retryRound(s, request, mac, stableId, attempt, failedStep);
                         return;
                     }
                     // 全部尝试耗尽：重连轮次中继续下一轮；否则终态失败
                     ReconnectPolicy rp = policyByStableId.get(stableId);
                     if (rp != null) {
                         QLog.w(TAG, "重连轮次连接失败，继续下一轮自动重连 stableId=" + stableId);
-                        releaseInternal(mac, true); // 清理本轮连接状态，保留重连登记
+                        releaseInternal(mac, true, request); // 清理本轮连接状态，保留重连登记
                         scheduleNextReconnectAttempt(request, mac, stableId, rp);
                         return;
                     }
                     notifyMergedListeners(stableId, merged -> merged.onFailed(mac, errorCode, failMsg));
                     listener.onFailed(mac, errorCode, failMsg);
-                    release(mac);
+                    releaseInternal(mac, false, request);
                 } finally {
-                    // 无论哪条路径（重试/最终失败），都放行建连闸门
+                    // 无论哪条路径（重试/最终失败），都放行建连闸门；
+                    // 扫描继续停着（重试路径要靠广播拿新鲜地址），由忙闲窗口统一恢复
                     established.countDown();
                 }
             }
         };
 
+        // 扫描让路由忙闲窗口统一驱动（acquireSlot 起止评估），这里不再按每台建连停/启
+
         // 分流：协议覆写了 connectSteps() 走自定义流程，否则走默认流程（零配置）
         // 两条流程在「GATT 建立后」由引擎统一收尾（removeBond 策略 + discoverServices + onGattReady）
-        if (steps != null && !steps.isEmpty()) {
-            connectionEngine.connect(session, steps, plugin, connectListener);
-        } else {
-            connectionEngine.connectDefault(session, plugin, request.getConnectParams(), connectListener);
+        try {
+            synchronized (requestLock) {
+                if (!isCurrentRequest(request) || activeSessions.get(mac) != session) {
+                    gateLatchByMac.remove(mac, established);
+                    return;
+                }
+                if (steps != null && !steps.isEmpty()) {
+                    connectionEngine.connect(session, steps, plugin, connectListener);
+                } else {
+                    connectionEngine.connectDefault(session, plugin, request.getConnectParams(), connectListener);
+                }
+            }
+        } catch (RuntimeException e) {
+            // 建连流程同步抛异常：不会有终态回调，闸门 latch 靠超时放行（下方 await 兜底）
+            throw e;
         }
 
-        // 等本台建连到终态，才放行下一台——这就是"建连串行（FIFO）"的关键闸门
+        // 按协议给建连和配对留足时间，再放行下一台。
         try {
-            established.await(CONNECT_GATE_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+            long roundTimeoutMs = connectionEngine.connectionRoundTimeoutMs(plugin, steps);
+            if (!established.await(roundTimeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                synchronized (requestLock) {
+                    if (established.getCount() != 0 && !connectedStableIds.contains(stableId)) {
+                        connectListener.onFailed(session, "Connect",
+                                com.qingzhu.ble.sdk.core.common.ErrorCode.CONNECT_TIMEOUT,
+                                "整轮建连超时：" + (roundTimeoutMs / 1000) + "s");
+                    }
+                }
+            }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } finally {
@@ -430,34 +582,128 @@ public final class ConnectionPool {
     }
 
     /**
-     * 连接失败后的整轮重试：清理当前失败的连接状态（槽位/GATT/缓存），
-     * 等从机复位后重新 executeConnect——复用扫描缓存闸门，设备重新广播才重连。
+     * 连接失败后的整轮重试：清理当前失败的连接状态（槽位/GATT），
+     * 等从机复位后重新 executeConnect。
+     *
+     * <p>扫描缓存只在"链路真的建立过"（发现服务/认证等步骤失败）时清——那种情况断开可能换址；
+     * 连接步骤（Connect）就失败说明链路根本没建立，地址不会变，保留缓存可以直接重试。
+     * 以前这里无条件清缓存，导致：一次 133 失败 → 缓存没了 → 干等设备重新广播 →
+     * 15s 超时 → 再重试，单台白花 17 秒（实测 V3 设备广播间隔长，一次都没扫到）。
      */
     private void retryRound(
             Session session,
             ConnectRequest request,
             String mac,
             String stableId,
-            int attempt
+            int attempt,
+            String failedStep
     ) {
         // 必须在 SessionRegistry.remove 之前取 client：remove 会 session.clear() 清空全部属性，
         // 之后再取永远是 null → GATT 不 disconnect/close → 系统保持到从机的链路，从机不再广播
         //（表现为设备关机再开机后扫不到，重启 App / 开关蓝牙才恢复）
-        GattClient client = session.get(SessionKeys.GATT_CLIENT);
-        activeSessions.remove(mac);
-        activeMacByStableId.remove(stableId);
-        SessionRegistry.remove(mac);
-        // 清缓存：失败后断开可能导致设备地址轮换，旧地址已失效，重连必须等新广播
-        com.qingzhu.ble.sdk.core.scan.ScanCache.getInstance().remove(stableId);
+        GattClient client;
+        synchronized (requestLock) {
+            if (!isCurrentRequest(request) || !activeSessions.remove(mac, session)) {
+                return;
+            }
+            client = session.get(SessionKeys.GATT_CLIENT);
+            activeMacByStableId.remove(stableId, mac);
+            SessionRegistry.remove(mac);
+        }
+        boolean linkEstablished = failedStep != null
+                && !"Connect".equalsIgnoreCase(failedStep);
+        if (linkEstablished) {
+            // 链路建立过再断开：设备可能换址（TXPGGP 一类），旧地址作废，重连必须等新广播
+            com.qingzhu.ble.sdk.core.scan.ScanCache.getInstance().remove(stableId);
+        } else {
+            QLog.d(TAG, "连接阶段失败（链路未建立），保留扫描缓存地址直接重试 stableId=" + stableId);
+        }
         long retryDelayMs = Math.min(RETRY_BASE_DELAY_MS * Math.max(1, attempt), RETRY_MAX_DELAY_MS);
         QLog.d(TAG, "连接失败重试退避 " + retryDelayMs + "ms stableId=" + stableId
-                + " attempt=" + attempt + "，等待新鲜广播后再发起");
+                + " attempt=" + attempt);
         Runnable retry = () -> executeConnect(request);
         if (client != null) {
             client.disconnect(() -> settleScheduler.schedule(retry, retryDelayMs,
                     java.util.concurrent.TimeUnit.MILLISECONDS));
         } else {
             settleScheduler.schedule(retry, retryDelayMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+        }
+    }
+
+    /**
+     * 注入建连窗口的扫描让路动作（平台适配层调用）。
+     *
+     * <p>连接与扫描共用射频窗口：扫描占空比高时，系统会把 connectGatt 排到十几秒甚至几十秒后，
+     * 上层连接兜底超时先到 → 判失败 → 立刻发起下一台 → 队列越积越长（「所有设备卡在连接中」）。
+     * 建连期间让扫描停一下，连接通常 1~2 秒建立。
+     *
+     * <p>动作按「连接池忙闲窗口」触发（不按每台建连）：忙 = 有等待/在途的建连请求，
+     * 停扫一次并撑到闲下；闲满宽限期（{@link #SCAN_RESUME_GRACE_MS}）恢复一次。
+     * 批量 N 台建连只产生 1 对停/启，避开系统 30s/5 次的 startScan 静默限流；
+     * 中途追加任务只要在宽限期内跟上，窗口自动延长（不需要上层有「批量」语义）。
+     */
+    public void setConnectScanGate(Runnable suspend, Runnable resume) {
+        this.scanSuspendAction = suspend;
+        this.scanResumeAction = resume;
+    }
+
+    /**
+     * 建连忙闲窗口评估：忙 = 停扫一次并撑住；闲满宽限期 = 恢复一次。
+     * 由 acquireSlot 起止、请求入队（waitingQueue / pendingByStableId）等忙闲变迁点调用。
+     * 宽限期内来新任务：取消恢复计时，窗口无缝延长。
+     */
+    private void evaluateScanGate() {
+        synchronized (scanGateLock) {
+            if (connectWorkPending()) {
+                if (scanResumeFuture != null) {
+                    scanResumeFuture.cancel(false);
+                    scanResumeFuture = null;
+                }
+                if (!scanSuspendedByPool) {
+                    scanSuspendedByPool = true;
+                    QLog.d(TAG, "建连忙窗口开始：暂停系统扫描（闲满 " + SCAN_RESUME_GRACE_MS + "ms 后恢复）");
+                    runScanGateAction(scanSuspendAction, "暂停扫描失败（忽略，继续建连）");
+                }
+            } else if (scanSuspendedByPool && scanResumeFuture == null) {
+                scanResumeFuture = settleScheduler.schedule(() -> {
+                    synchronized (scanGateLock) {
+                        scanResumeFuture = null;
+                        if (connectWorkPending() || !scanSuspendedByPool) {
+                            return; // 宽限期内又来任务（竞态兜底）：窗口继续，不动扫描
+                        }
+                        scanSuspendedByPool = false;
+                        QLog.d(TAG, "建连忙窗口结束：恢复系统扫描");
+                        runScanGateAction(scanResumeAction, "恢复扫描失败（忽略）");
+                    }
+                }, SCAN_RESUME_GRACE_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+            }
+        }
+    }
+
+    /**
+     * 连接池是否有等待/在途的建连工作。
+     * 已连接保持中的设备不算——建连完成后它们不再抢建连射频；轮到下一台建连时窗口自然重启。
+     *
+     * <p>等设备广播的请求（waitingScanByStableId）<b>故意不算</b>：它们恰恰需要扫描活着
+     * （等广播 → 停扫 → 永远等不到 → 自锁）。忙窗口因等广播请求而归零时，宽限期后扫描恢复，
+     * 设备重新广播被扫到 → 下一轮建连 → 窗口重启。此时在途建连仍在的话，等广播的设备
+     * 最多多等「当前台建连完 + 宽限期」（数秒），远小于 30s 等待超时。
+     */
+    private boolean connectWorkPending() {
+        return gateInFlight.get() > 0
+                || !waitingQueue.isEmpty()
+                || !pendingByStableId.isEmpty();
+    }
+
+    /** 执行扫描让路动作（未注入 = 空操作；异常吞掉不阻断连接流程） */
+    private void runScanGateAction(Runnable action, String errorMsg) {
+        if (action == null) {
+            return;
+        }
+        try {
+            action.run();
+        } catch (Exception e) {
+            QLog.e(TAG, errorMsg, e);
         }
     }
 
@@ -479,7 +725,7 @@ public final class ConnectionPool {
     /** 断开/连接失败时释放槎位，并尝试把全局等待队列里的下一个请求补上来。
      *  这是"主动断开"入口：意外断开走 {@link #onUnexpectedDisconnect}（会驱动自动重连）。 */
     public void release(String mac) {
-        releaseInternal(mac, false);
+        releaseInternal(mac, false, null);
     }
 
     /**
@@ -488,45 +734,57 @@ public final class ConnectionPool {
      *          （{@code policyByStableId}），下一轮重连照常调度；false = 用户主动断开，
      *          撤销重连登记（未发起的重连就此取消）。
      */
-    private void releaseInternal(String mac, boolean preserveReconnect) {
-        // 建连途中被释放：连接流程已被取消，不会再回调终态，这里主动放行建连闸门，
-        // 否则闸门被这台已取消的设备占满 30s，期间所有设备的新连接都排队
-        java.util.concurrent.CountDownLatch gate = gateLatchByMac.get(mac);
-        if (gate != null) {
-            gate.countDown();
-        }
-        // 停心跳（意外断开路径在 onUnexpectedDisconnect 里已停，这里重复调用是幂等的）
-        com.qingzhu.ble.sdk.core.connect.HeartbeatManager.get().stop(mac);
-        Session session = activeSessions.remove(mac);
-        String stableId = session != null
-                ? session.get(SessionKeys.STABLE_ID)
-                : stableIdByMac.remove(mac); // 意外断开后的撤销场景：session 已清，靠反查表拿 stableId
-        if (stableId != null) {
-            activeRequestByStableId.remove(stableId);
-            if (!preserveReconnect) {
-                // 主动断开：撤销自动重连登记（未发起的重连就此取消）
+    private void releaseInternal(String mac, boolean preserveReconnect, ConnectRequest expected) {
+        String stableId;
+        String connectionMac;
+        GattClient client;
+        synchronized (requestLock) {
+            if (expected != null && !isCurrentRequest(expected)) {
+                return;
+            }
+            stableId = stableIdByMac.get(mac);
+            connectionMac = stableId == null ? mac : activeMacByStableId.getOrDefault(stableId, mac);
+            Session session = activeSessions.remove(connectionMac);
+            client = session == null ? null : session.get(SessionKeys.GATT_CLIENT);
+            if (stableId != null && !preserveReconnect) {
+                activeRequestByStableId.remove(stableId);
+                waitingScanByStableId.remove(stableId);
+                pendingByStableId.remove(stableId);
+                waitingQueue.removeIf(request -> stableId.equals(request.getDevice().getStableId()));
+                stableIdByMac.entrySet().removeIf(entry -> stableId.equals(entry.getValue()));
                 policyByStableId.remove(stableId);
             }
-            // 立刻清理 ScanCache 里这台设备的地址数据：断开后地址可能已失效（部分设备断连必换址），
-            // "缓存里有没有"成为地址新鲜度的唯一判据——重新连接必须等设备重新广播被扫到。
-            // UI 层的行数据不受影响（行保留的是 QDevice 快照），等新广播到达自动刷新。
-            com.qingzhu.ble.sdk.core.scan.ScanCache.getInstance().remove(stableId);
-            activeMacByStableId.remove(stableId);
-            connectedStableIds.remove(stableId);
-            QLog.d(TAG, "【断开】", "已清理设备的扫描缓存记录 stableId=" + stableId + "（重连需等设备重新广播）");
+            if (stableId != null) {
+                activeMacByStableId.remove(stableId);
+                connectedStableIds.remove(stableId);
+                if (client != null) {
+                    releasingStableIds.add(stableId);
+                }
+            }
+            SessionRegistry.remove(connectionMac);
+            com.qingzhu.ble.sdk.core.connect.HeartbeatManager.get().stop(connectionMac);
+            // 取消的请求不再回调终态，主动放行建连闸门。
+            java.util.concurrent.CountDownLatch gate = gateLatchByMac.get(connectionMac);
+            if (gate != null) {
+                gate.countDown();
+            }
+        }
+        if (stableId != null) {
+            // 保留 ScanCache 里的地址，不清：短连接场景（连 → 发 → 断，如批量刷图）下一次点击
+            // 可以直接复用刚扫到的地址秒连；以前这里清缓存，导致每台设备都要「干等重新广播」
+            // （广播间隔长的设备 15s 都等不到，表现为「一个设备也很难连」）。
+            // 地址确实变了（部分设备断连换址）也不怕：连旧地址会失败，ConnectionPool 在
+            // 连接失败（retryRound / hardCleanupForReconnectFailure）时再清缓存并等新广播。
+            // UI 层的行数据是 QDevice 快照，不受影响，新广播到达会自行刷新。
+            QLog.d(TAG, "【断开】", "保留扫描缓存地址 stableId=" + stableId + "（下次可直接重连，地址失效时连接失败再清）");
             // 连接尚未建立就已释放（如用户在连接中点断开）：合并等待的调用方统一收到失败，避免悬挂
             notifyMergedListeners(stableId, merged -> merged.onFailed(mac,
                     com.qingzhu.ble.sdk.core.common.ErrorCode.INTERNAL_ERROR, "连接已被取消/断开"));
-            GattClient client = session != null ? session.get(SessionKeys.GATT_CLIENT) : null;
             if (client != null) {
-                // 标记释放中：底层 GATT 异步断开（优雅断开 + 3s 兜底，保证 onClosed 必达），
-                // 完全关闭前该设备的新连接请求会排队
-                releasingStableIds.add(stableId);
-                QLog.d(TAG, "【断开】", "释放连接 mac=" + mac + "（等待底层 GATT 完全关闭）");
-                client.disconnect(() -> onReleaseCompleted(mac, stableId));
+                QLog.d(TAG, "【断开】", "释放连接 mac=" + connectionMac + "（等待底层 GATT 完全关闭）");
+                client.disconnect(() -> onReleaseCompleted(connectionMac, stableId));
             }
         }
-        SessionRegistry.remove(mac);
         drainWaitingQueue();
     }
 
@@ -535,7 +793,8 @@ public final class ConnectionPool {
      * 之后执行该设备排队的连接请求（取最后一次点击）。等待期间新请求照常进队列并被覆盖。
      */
     private void onReleaseCompleted(String mac, String stableId) {
-        QLog.i(TAG, "【断开】", "设备已完全释放 mac=" + mac + "，等待从机复位 " + RELEASE_SETTLE_MS + "ms 后接受重连");
+        final long settleMs = releaseSettleMs();
+        QLog.i(TAG, "【断开】", "设备已完全释放 mac=" + mac + "，等待从机复位 " + settleMs + "ms 后接受重连");
         ConnectRequest pending = stableId != null ? pendingByStableId.remove(stableId) : null;
         settleScheduler.schedule(() -> {
             if (stableId != null) {
@@ -549,7 +808,7 @@ public final class ConnectionPool {
                 return;
             }
             drainWaitingQueue();
-        }, RELEASE_SETTLE_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+        }, settleMs, java.util.concurrent.TimeUnit.MILLISECONDS);
     }
 
     /**
@@ -566,12 +825,11 @@ public final class ConnectionPool {
             QLog.d(TAG, "【断开】", "断开事件来自主动释放流程，跳过意外断开处理 stableId=" + stableId);
             return;
         }
-        ConnectRequest request = activeRequestByStableId.remove(stableId);
+        ConnectRequest request = activeRequestByStableId.get(stableId);
         Session session = activeSessions.remove(mac);
         // 必须在 SessionRegistry.remove（会 session.clear()）之前取 client，否则拿到 null → GATT 泄漏
         GattClient client = session != null ? session.get(SessionKeys.GATT_CLIENT) : null;
         activeMacByStableId.remove(stableId);
-        stableIdByMac.remove(mac);
         // 注意：policyByStableId 不能在这里移除——它是"重连是否被用户撤销"的判断依据，
         // 重连全程保持登记，仅在用户主动 release 或重试耗尽时移除
         com.qingzhu.ble.sdk.core.scan.ScanCache.getInstance().remove(stableId); // 地址已失效，重连等重新广播
@@ -595,7 +853,7 @@ public final class ConnectionPool {
         Runnable afterClosed = () -> settleScheduler.schedule(() -> {
             releasingStableIds.remove(stableId);
             // 等待期间用户主动 release 过 → 登记被撤销，取消重连
-            if (!policyByStableId.containsKey(stableId)) {
+            if (!isCurrentRequest(request) || !policyByStableId.containsKey(stableId)) {
                 QLog.d(TAG, "自动重连已取消（用户主动断开）stableId=" + stableId);
                 drainWaitingQueue();
                 return;
@@ -616,8 +874,12 @@ public final class ConnectionPool {
      */
     private void scheduleNextReconnectAttempt(ConnectRequest request, String mac, String stableId,
                                               ReconnectPolicy policy) {
+        if (!isCurrentRequest(request)) {
+            return;
+        }
         int attempt = request.nextReconnectAttempt();
         if (attempt > policy.getMaxRetries()) {
+            activeRequestByStableId.remove(stableId, request);
             QLog.e(TAG, "自动重连 " + policy.getMaxRetries() + " 次均失败 stableId=" + stableId);
             // 主动清理：确保底层连接彻底断开 + 清空扫描缓存。设备重新上电后若系统仍残留
             // 到旧地址的连接状态，会把它当"已连接"而不上报其广播（表现为列表永远不显示）；
@@ -658,21 +920,40 @@ public final class ConnectionPool {
     }
 
     /**
-     * 执行一个连接请求的统一入口：以"扫描缓存里有没有该设备的记录"作为地址新鲜度的唯一判据。
-     * - 有记录（设备正在广播，地址是新鲜的）→ 直接连接；
-     * - 没有记录（刚断开清了缓存、或设备还没重新广播）→ 挂起等待，设备重新被扫到后自动连接，
+     * 按 stableId 从扫描缓存解析"可连接设备"：
+     * - 缓存没有记录 → null（等重新广播）；
+     * - 该协议不要求新鲜度（阈值 &le; 0，默认）→ 缓存里有就直接用（地址稳定协议，连不上走失败/重试兜底）；
+     * - 该协议配置了新鲜度阈值（地址轮换协议）→ 要求在阈值时间内被扫到过，否则 null。
+     */
+    private QDevice resolveConnectableDevice(String stableId) {
+        QDevice cached = com.qingzhu.ble.sdk.core.scan.ScanCache.getInstance().get(stableId);
+        if (cached == null) {
+            return null;
+        }
+        ProtocolType type = cached.getProtocolType();
+        long threshold = AddressFreshnessPolicy.getThreshold(
+                type != null ? type.getId() : null);
+        if (threshold <= 0 || cached.isInRange(threshold)) {
+            return cached;
+        }
+        return null;
+    }
+
+    /**
+     * 执行一个连接请求的统一入口：以"扫描缓存里有没有该设备的记录"作为地址判据。
+     * - 有记录且通过该协议的新鲜度检查（默认不检查）→ 直接连接；
+     * - 没有记录 / 地址轮换协议且地址过期 → 挂起等待，设备重新被扫到后自动连接，
      *   超时（WAIT_SCAN_TIMEOUT_MS）则失败并提示。
-     * 这样所有时序问题（旧地址、从机未复位、缓存过期）都被同一个闸门挡住：
-     * 拿不到新鲜地址就不发 GATT 连接。
      */
     private void executeConnect(ConnectRequest request) {
+        if (!isCurrentRequest(request)) {
+            return;
+        }
         String stableId = request.getDevice().getStableId();
-        // 所有协议都走同一个新鲜地址闸门。地址稳定的协议也不能无条件拿旧缓存盲连：
-        // 设备可能休眠、复位、被其他主机占用，旧地址虽然格式没变，但此刻未必可连接。
-        QDevice fresh = com.qingzhu.ble.sdk.core.scan.ScanCache.getInstance().getFresh(stableId, ADDR_FRESHNESS_MS);
-        if (fresh != null) {
-            QLog.d(TAG, "扫描缓存命中（地址新鲜），直接连接 stableId=" + stableId + " mac=" + fresh.getMac());
-            acquireSlot(request, fresh);
+        QDevice connectable = resolveConnectableDevice(stableId);
+        if (connectable != null) {
+            QLog.d(TAG, "扫描缓存命中，直接连接 stableId=" + stableId + " mac=" + connectable.getMac());
+            acquireSlot(request, connectable);
             return;
         }
         waitForDeviceReappear(request);
@@ -681,18 +962,18 @@ public final class ConnectionPool {
     /** 等待设备重新被扫到（每 300ms 查一次缓存；同一设备重复点击只保留最后一次请求） */
     private void waitForDeviceReappear(ConnectRequest request) {
         String stableId = request.getDevice().getStableId();
-        waitingScanByStableId.put(stableId, request);
+        waitingScanByStableId.compute(stableId, (id, previous) -> isCurrentRequest(request) ? request : previous);
         long deadline = System.currentTimeMillis() + WAIT_SCAN_TIMEOUT_MS;
         QLog.d(TAG, "设备暂无新鲜扫描数据，等待重新广播 stableId=" + stableId
                 + "（最长 " + WAIT_SCAN_TIMEOUT_MS / 1000 + "s，期间重复点击会更新请求）");
         final java.util.concurrent.ScheduledFuture<?>[] holder = new java.util.concurrent.ScheduledFuture<?>[1];
         holder[0] = settleScheduler.scheduleWithFixedDelay(() -> {
             try {
-                if (waitingScanByStableId.get(stableId) != request) {
+                if (!isCurrentRequest(request) || waitingScanByStableId.get(stableId) != request) {
                     holder[0].cancel(false); // 被更新的请求替代，本任务作废
                     return;
                 }
-                QDevice fresh = com.qingzhu.ble.sdk.core.scan.ScanCache.getInstance().getFresh(stableId, ADDR_FRESHNESS_MS);
+                QDevice fresh = resolveConnectableDevice(stableId);
                 if (fresh != null) {
                     waitingScanByStableId.remove(stableId, request);
                     holder[0].cancel(false);
@@ -713,6 +994,7 @@ public final class ConnectionPool {
                     }
                     String msg = "等待设备重新广播超时（" + WAIT_SCAN_TIMEOUT_MS / 1000
                             + "s），请确认设备在广播范围内";
+                    activeRequestByStableId.remove(stableId, request);
                     // 整轮重试后残留的合并调用方也要收到最终失败（避免悬挂）
                     notifyMergedListeners(stableId, merged -> merged.onFailed(request.getMac(),
                             com.qingzhu.ble.sdk.core.common.ErrorCode.RESCAN_TIMEOUT, msg));
@@ -748,9 +1030,12 @@ public final class ConnectionPool {
     /** 全局等待队列补位（槎位空闲时取队首） */
     private void drainWaitingQueue() {
         if (activeSessions.size() < maxPoolSize) {
-            ConnectRequest next = waitingQueue.poll();
-            if (next != null) {
-                executeConnect(next);
+            ConnectRequest next;
+            while ((next = waitingQueue.poll()) != null) {
+                if (isCurrentRequest(next)) {
+                    executeConnect(next);
+                    return;
+                }
             }
         }
     }

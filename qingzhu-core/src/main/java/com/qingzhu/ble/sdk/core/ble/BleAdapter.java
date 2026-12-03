@@ -40,6 +40,27 @@ public interface BleAdapter {
     /** 清空扫描缓存（增量缓存，SDK 不主动清，需要时手动清） */
     void clearScanCache();
 
+    /**
+     * 建连窗口停放系统扫描：连接与扫描共用射频窗口，扫描占空比高时建连会被系统排队十几秒，
+     * 上层连接超时后误判失败（表现为「所有设备都卡在连接中」）。建连前停放、终态后 {@link #resumeScanAfterConnect()} 恢复。
+     * 平台无此概念时保持默认空实现即可。
+     */
+    default void suspendScanForConnect() {
+    }
+
+    /** 建连终态恢复扫描（与 {@link #suspendScanForConnect()} 成对） */
+    default void resumeScanAfterConnect() {
+    }
+
+    /** 并发建连数：1 = 串行（默认）；>1 = 多台同时建连。平台不支持时保持默认空实现 */
+    default void setConnectConcurrency(int n) {
+    }
+
+    /** 当前生效的并发建连数（默认 1） */
+    default int getConnectConcurrency() {
+        return 1;
+    }
+
     // ============ 连接 ============
 
     /** 连接设备（内部建连串行；重连策略由上层任务内核决定，这里只负责连这一次） */

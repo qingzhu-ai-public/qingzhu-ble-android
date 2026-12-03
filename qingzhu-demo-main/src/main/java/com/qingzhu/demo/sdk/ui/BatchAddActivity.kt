@@ -5,9 +5,12 @@ package com.qingzhu.demo.sdk.ui
 
 import android.content.Intent
 import android.os.Bundle
+import android.view.View
 import android.widget.EditText
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.qingzhu.demo.sdk.R
 import com.qingzhu.demo.sdk.sheet.CommandSheet
 
@@ -19,6 +22,7 @@ class BatchAddActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_batch_add)
+        applyWindowInsets()
 
         // 标题栏返回按钮（系统返回键本来就走 finish，这里补界面上的入口）
         findViewById<android.view.View>(R.id.btnBack).setOnClickListener { finish() }
@@ -41,6 +45,16 @@ class BatchAddActivity : AppCompatActivity() {
                 com.qingzhu.demo.sdk.MainActivity.pendingSwitchToTask = true
                 finish()
             }, false)
+        }
+    }
+
+    /** Android 15 起强制 edge-to-edge：给内容留出系统栏，避免标题顶到状态栏、底部被手势条压住 */
+    private fun applyWindowInsets() {
+        val root = findViewById<View>(android.R.id.content)
+        ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
         }
     }
 

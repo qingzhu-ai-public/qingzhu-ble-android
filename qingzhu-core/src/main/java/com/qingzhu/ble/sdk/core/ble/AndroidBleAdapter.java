@@ -91,6 +91,17 @@ public final class AndroidBleAdapter implements BleAdapter {
         // 内建连接自适应：硬件体检 + 恢复历史经验，自动写进并发容量
         AdaptiveConcurrency.get().init(this.context);
         connectionPool.setConcurrencyCapacity(AdaptiveConcurrency.get().recommend());
+
+        // 建连窗口扫描让路：连接与扫描抢同一个射频窗口，扫描不停会让 connectGatt 排队到超时
+        connectionPool.setConnectScanGate(this::suspendScanForConnect, this::resumeScanAfterConnect);
+
+        // 并发建连数（ble.connectConcurrency，默认 1 = 串行）
+        try {
+            connectionPool.setConnectConcurrency(
+                    com.qingzhu.ble.sdk.core.settings.BleSettings.get()
+                            .getInt("ble.connectConcurrency"));
+        } catch (Throwable ignored) {
+        }
     }
 
     // ============ 扫描 ============
@@ -217,6 +228,32 @@ public final class AndroidBleAdapter implements BleAdapter {
         if (engine != null) {
             engine.clear();
         }
+    }
+
+    @Override
+    public void suspendScanForConnect() {
+        AndroidBleScanner s = platformScanner;
+        if (s != null) {
+            s.suspend();
+        }
+    }
+
+    @Override
+    public void resumeScanAfterConnect() {
+        AndroidBleScanner s = platformScanner;
+        if (s != null) {
+            s.resume();
+        }
+    }
+
+    @Override
+    public void setConnectConcurrency(int n) {
+        connectionPool.setConnectConcurrency(n);
+    }
+
+    @Override
+    public int getConnectConcurrency() {
+        return connectionPool.getConnectConcurrency();
     }
 
     // ============ 连接 ============

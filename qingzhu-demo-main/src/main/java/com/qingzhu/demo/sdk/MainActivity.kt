@@ -14,6 +14,8 @@ import android.widget.ImageView
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.fragment.app.Fragment
 import com.qingzhu.demo.sdk.sheet.CommandSheet
 import com.qingzhu.demo.sdk.ui.ConfigFragment
@@ -45,6 +47,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+        applyWindowInsets()
 
         // 初始化 SDK + 注册协议 + 启动扫描（单例统一管理，只调一次）
         SdkManager.init(this)
@@ -80,6 +83,19 @@ class MainActivity : AppCompatActivity() {
         }
         if (intent?.getStringExtra("sheet") == "settings") {
             com.qingzhu.demo.sdk.sheet.SettingsSheet.show(this)
+        }
+    }
+
+    /**
+     * Android 15（targetSdk 35）起强制 edge-to-edge：页面会绘制到状态栏/导航栏下面，
+     * 表现为标题顶到状态栏、底部导航被手势条压住。这里给内容统一留出系统栏 insets。
+     */
+    private fun applyWindowInsets() {
+        val root = findViewById<View>(android.R.id.content)
+        ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
         }
     }
 

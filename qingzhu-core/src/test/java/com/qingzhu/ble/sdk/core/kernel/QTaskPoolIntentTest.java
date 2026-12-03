@@ -131,6 +131,26 @@ public class QTaskPoolIntentTest {
     }
 
     @Test
+    public void connectAgainWhileConnectingWaitsForTheSameGattAttempt() {
+        QTask task = pool.createTask(device);
+        List<TaskResult> results = new ArrayList<>();
+        task.connect(results::add);
+        idle();
+
+        task.connect(results::add);
+        idle();
+        assertEquals(1, adapter.connectCalls);
+        assertEquals(0, adapter.disconnectCalls);
+        assertTrue(results.isEmpty());
+
+        adapter.connectSink.onConnected(device.getMac());
+        idle();
+        assertEquals(TaskState.CONNECTED, task.getState());
+        assertEquals(2, results.size());
+        assertTrue(results.stream().allMatch(TaskResult::isSuccess));
+    }
+
+    @Test
     public void sendSuccessCallsBackPayloadOnce() {
         QTask task = connectedTask();
         List<TaskResult> results = new ArrayList<>();
