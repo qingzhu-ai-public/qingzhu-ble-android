@@ -222,7 +222,7 @@ pre .cm{color:#6B7F9C}
       </div>
       <div class="tier l2">
         <div class="side-lbl">共享</div>
-        <div class="bar"><span class="pk">ConnectionPool</span><span class="ds">最多 7 条连接，无界排队，建连串行</span></div>
+        <div class="bar"><span class="pk">ConnectionPool</span><span class="ds">连接容量与建连并发分别控制，默认串行建连，可调到 4 台</span></div>
       </div>
       <div class="tier l2">
         <div class="side-lbl"></div>
@@ -423,7 +423,8 @@ pre .cm{color:#6B7F9C}
   <div class="hd"><span class="no">10</span><h2>数字与边界</h2></div>
   <div class="plate">
     <div class="stats">
-      <div class="stat"><b>7</b><small>并发连接</small></div>
+      <div class="stat"><b>7</b><small>连接池初始容量</small></div>
+      <div class="stat"><b>1–4</b><small>可设定的建连并发</small></div>
       <div class="stat"><b>1</b><small>传输窗口</small></div>
       <div class="stat"><b>10000</b><small>每设备指令队列</small></div>
       <div class="stat"><b>∞</b><small>连接等待队列</small></div>
@@ -434,7 +435,7 @@ pre .cm{color:#6B7F9C}
         <thead><tr><th style="width:260px">边界</th><th style="width:110px">状态</th><th>说明</th></tr></thead>
         <tbody>
           <tr><td><code>send</code> 线程安全</td><td><span class="b no">需调用方保证</span></td><td>内部无锁，并发调用可能串包</td></tr>
-          <tr><td>任务自动回收</td><td><span class="b no">未提供</span></td><td>需定时 deleteTask</td></tr>
+          <tr><td>页面任务回收</td><td><span class="b n">由宿主管理</span></td><td>页面退出前调用自己持有任务的 <code>delete()</code>，释放连接并停止已排队的重试</td></tr>
           <tr><td>状态通知开销</td><td><span class="b wip">O(n)</span></td><td>每次变化生成全量快照，上千任务会卡</td></tr>
           <tr><td>排队超时</td><td><span class="b wip">无</span></td><td>连接队列里的请求要等前面全部完成</td></tr>
           <tr><td>设备主动上报</td><td><span class="b no">未实现</span></td><td><code>QTask</code> 没有 listen</td></tr>

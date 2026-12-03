@@ -1,4 +1,4 @@
-5ba991c724c79bb1d65e30e9c4bdab211bc0cb4e161b081fa8cf487f479fa38d  qingzhu-demo-main-v1.0-debug.apk
-d4f84b592cf0a40b6a526fb7a99099169aa3ed484535be1a03b298f2d3982c24  qingzhu-demo-sim-generic-v1.0-debug.apk
+1ce7c4e5d352f87d3527e39bc38fdb618eefa26e1241e81b61465025c42a72c5  qingzhu-demo-main-v1.0-debug.apk
+44874472ef6c871d4d5a218ed6e3045863678be5733da1557d6fee0a803a5b8e  qingzhu-demo-sim-generic-v1.0-debug.apk
 a536b5e4ddd7119e08b7c81814e676520aebb75d6065c155dce464b0aa86bd9c  qingzhu-demo-sim-eddystone-v1.0-debug.apk
 196b667fd2d2799eeac808148bdb0d2d9b4689706f528503c1bfed3614150621  bthome-thermometer-v1.0-debug.apk

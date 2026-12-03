@@ -254,7 +254,7 @@
     <table class="cmp">
       <tr><th style="width:34%">常见做法 / 薄封装 SDK</th><th>青竹 BLE SDK</th></tr>
       <tr><td>每个 App 自己写扫描 → 连接 → 分包 → 超时 → 重试的状态机</td><td>任务池托管全流程，业务只用一条 <code>QCommand</code> 表达意图</td></tr>
-      <tr><td>多台同时建连，Android BLE 栈互相撞车（133 / 排队 / 越连越慢）</td><td>建连串行闸门 + 1–7 并发容量，按机型体检给起点</td></tr>
+      <tr><td>多台同时建连，Android BLE 栈互相撞车（133 / 排队 / 越连越慢）</td><td>建连、保有连接和传输分别限流，默认串行建连。目标机型验证后可调到 2–4 台并行建连。</td></tr>
       <tr><td>设备换地址就重复建任务、列表里一行变两行</td><td>stableId 全链路去重 + 扫描缓存地址新鲜度，换址自动跟随</td></tr>
       <tr><td>失败只知道「失败了」，排查靠猜</td><td>TaskState / TaskStage / ErrorCode / 进度快照，知道卡在哪一步</td></tr>
       <tr><td>每接一种新设备，就往核心加 if/else</td><td>协议插件化：公共能力在 core，设备差异上浮为插件</td></tr>
@@ -313,7 +313,7 @@ BLUETOOTH_SCAN · BLUETOOTH_CONNECT · ACCESS_FINE_LOCATION · WAKE_LOCK</pre>
 <pre><span class="t">QingzhuSdk</span>.init(context.getApplicationContext());</pre></div>
       </div></div>
       <div class="step"><div class="i">2</div><div>
-        <h4>扫描（按 stableId 去重，每秒批量回调）</h4><p>扫描常开；任务需要寻人时内核会自动拉起。退出界面或登出时由业务调用 <code>stopScan()</code>。</p>
+        <h4>扫描（按 stableId 去重，每秒批量回调）</h4><p>任务需要寻人时内核会自动开启扫描，建连忙碌时会短暂停扫。业务在退出专属扫描场景或登出时调用 <code>stopScan()</code>。</p>
         <div class="codebox"><div class="bar"><b>Java</b><button class="copy" type="button">复制</button></div>
 <pre><span class="t">QingzhuSdk</span>.startScan(devices -&gt; showList(devices));
 <span class="t">QingzhuSdk</span>.setScanStateListener(scanning -&gt; updateIndicator(scanning));
@@ -387,6 +387,7 @@ task.send(cmd, result -&gt; {
       <tr><td><code>identityKey()</code></td><td>建议</td><td>声明身份字段，stableId 由内核统一分配，换 MAC 仍认得同一台</td></tr>
       <tr><td><code>beforeConnect()</code></td><td>可选</td><td>连接前钩子：重寻址、取密钥、握手；完成后调 <code>onReady</code></td></tr>
       <tr><td><code>onGattReady()</code></td><td>可选</td><td>业务准备：找特征、协商 MTU、使能通知、认证</td></tr>
+      <tr><td><code>gattReadyTimeoutMs()</code></td><td>可选</td><td>服务发现后等待协议初始化的时限，默认 30 秒。等待用户配对的插件可单独调整。</td></tr>
       <tr><td><code>connectSteps()</code></td><td>可选</td><td>自定义连接步骤；返回 null 走内核默认流程</td></tr>
       <tr><td><code>heartbeatCommand()</code> / <code>heartbeatConfig()</code></td><td>可选</td><td>声明心跳指令与协议级节奏；返回 null 即零开销不做心跳</td></tr>
       <tr><td><code>scanConfig()</code> / <code>scanManufacturerIds()</code></td><td>可选</td><td>系统扫描参数与硬件过滤下沉；全部协议都声明厂商 ID 时才下沉</td></tr>
@@ -447,10 +448,10 @@ task.send(<span class="t">QCommand</span>.builder().send(<span class="s">"{\"act
     <h3 class="sec">六个核心机制</h3>
     <div class="cards">
       <div class="card"><span class="tag">01 任务池</span><h4>一设备一任务</h4><p>任务 = 设备 + 可选命令；命令进有界 FIFO 意图队列，状态在 UNKNOWN / READY 与 SEARCHING → QUEUED → CONNECTING → CONNECTED → SENDING 之间流转。所有终态收口到一处，保证每条命令恰好回调一次。</p></div>
-      <div class="card"><span class="tag">02 连接池</span><h4>串行进门，池化管理</h4><p>并发容量 1–7，建连走全局串行闸门，避免 Android BLE 栈同时建连互相撞车；连上之后各任务并行推进。容量起点按机型体检给出，支持手动接管。</p></div>
-      <div class="card"><span class="tag">03 身份与缓存</span><h4>stableId 全链路去重</h4><p>协议声明身份字段，扫描引擎生成稳定 id；扫描缓存按它组织、跨换址只留最新地址。连接前以「地址新鲜度」为唯一闸门，换址自动跟随，不重复建任务。</p></div>
+      <div class="card"><span class="tag">02 连接池</span><h4>建连与传输分别调度</h4><p>默认串行建连，可调至 2–4 台。连接池另行控制保有连接数，已连接设备按传输窗口并行发送。</p></div>
+      <div class="card"><span class="tag">03 身份与缓存</span><h4>stableId 全链路去重</h4><p>扫描缓存按稳定设备 ID 保存最新地址。清除失效地址时保留身份映射，地址会轮换的协议可配置缓存有效期。</p></div>
       <div class="card"><span class="tag">04 扫描引擎</span><h4>识别、去重、自愈</h4><p>逐条识别并实时更新缓存，按秒批量上报；看门狗应对零广播、启动限流避开系统风控，蓝牙开关与亮屏事件自动恢复扫描，离开范围只置灰不删快照。</p></div>
-      <div class="card"><span class="tag">05 超时与重试</span><h4>分层，不互相打架</h4><p>连接回调兜底、连接流程步骤超时、单条命令应答超时、大块传输停滞检测各管一层；优先级为单条命令 &gt; 连接级参数 &gt; 全局配置 &gt; 默认值。失败带 stage / error，重试间隔与退避统一。</p></div>
+      <div class="card"><span class="tag">05 超时与重试</span><h4>分阶段计时</h4><p>系统 GATT 连接回调和协议初始化默认各等 30 秒，分别计时。命令应答超时按单条命令、连接参数、全局配置的顺序读取。</p></div>
       <div class="card"><span class="tag">06 生命周期治理</span><h4>迟到回调与资源回收</h4><p>取消、断开、删除三种语义严格区分；删除任务会作废排队意图、递增发送代次让迟到回调失效，并回收仍占用的链路。心跳探活与永久重连复用同一套收尾流程。</p></div>
     </div>
 
@@ -458,8 +459,8 @@ task.send(<span class="t">QCommand</span>.builder().send(<span class="s">"{\"act
     <table>
       <tr><th style="width:32%">取舍</th><th>为什么这样设计</th></tr>
       <tr><td>连接参数属于任务，不属于命令</td><td>「这台设备怎么连」是设备级信息；命令只描述「这次干什么」。core 只承载、不翻译，由协议在连接前钩子读取。</td></tr>
-      <tr><td>扫描常开，不因建连暂停</td><td>扫描缓存要求逐条实时更新，连接池的重连轮询依赖新鲜地址。射频竞争用「建连串行闸门 + 传输窗口」治理，而不是停扫描。</td></tr>
-      <tr><td>建连串行、传输并行</td><td>同时建连会让 BLE 栈不稳定、批量反而变慢；连上之后各设备各发各的，互不等待。</td></tr>
+      <tr><td>建连期间集中暂停扫描</td><td>一批连接共用一个扫描暂停窗口，空闲后恢复扫描和原有配置。只等待新广播时可继续扫描。</td></tr>
+      <tr><td>建连和传输分别限流</td><td>默认串行建连，已连接设备按传输窗口并行。提高建连并发前需在目标手机上验证。</td></tr>
       <tr><td>命令结果恰好回调一次</td><td>成功、失败、取消、删除、超时、拒收都从同一个终态收口，用原子完成标记挡住重复回调，业务不用自己防「回调两次」。</td></tr>
       <tr><td>协议按运行时注册</td><td>公开仓库以源码模块编译期依赖 + 运行时 <code>ProtocolRegistry.register</code> 装配；插件声明可配项但不赋值，取值权留给上层。</td></tr>
       <tr><td>大数据按「停滞」判超时</td><td>刷图 / OTA 数据量差异极大，按总时长容易误杀；有进展就续命，停滞才判失败，并配合 WakeLock 与写入窗口保序。</td></tr>
