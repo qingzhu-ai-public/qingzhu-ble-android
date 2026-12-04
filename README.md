@@ -29,7 +29,7 @@ Qingzhu-BLE 是一个**以任务为中心**的 Android BLE SDK：一台设备就
 
 **快速入口**
 
-[在线文档](https://qingzhu-ai-public.github.io/qingzhu-ble-android/)（[接入指南](https://qingzhu-ai-public.github.io/qingzhu-ble-android/index.html?view=guide) · [架构全景](https://qingzhu-ai-public.github.io/qingzhu-ble-android/index.html?view=arch)） · [下载试玩](#a1-下载试玩) · [全栈蓝牙课堂](https://qingzhu-ai-public.github.io/qingzhu-blue/academy/index.html) · 实现思路文章《[AI 时代，如何做一个生产级 Android BLE SDK ？](https://qingzhu-ai-public.github.io/qingzhu-blue/#android/experience/from-runnable-to-production)》 · [Fullstack 教学基线源码](reference/fullstack)
+[在线文档](https://qingzhu-ai-public.github.io/qingzhu-ble-android/)（[接入指南](https://qingzhu-ai-public.github.io/qingzhu-ble-android/index.html?view=guide) · [架构全景](https://qingzhu-ai-public.github.io/qingzhu-ble-android/index.html?view=arch)） · [AI 知识库](docs/ai/README.md)（给 AI 读的 SDK 说明） · [下载试玩](#a1-下载试玩) · [全栈蓝牙课堂](https://qingzhu-ai-public.github.io/qingzhu-blue/academy/index.html) · 实现思路文章《[AI 时代，如何做一个生产级 Android BLE SDK ？](https://qingzhu-ai-public.github.io/qingzhu-blue/#android/experience/from-runnable-to-production)》 · [Fullstack 教学基线源码](reference/fullstack)
 
 ## 目录
 
