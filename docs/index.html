@@ -498,8 +498,8 @@ task.send(<span class="t">QCommand</span>.builder().send(<span class="s">"{\"act
      c:'<span class="k">for</span> (<span class="t">String</span> mac : macs) {\n    <span class="t">QTask</span> t = <span class="t">QingzhuSdk</span>.getTask(mac);\n    <span class="k">if</span> (t == <span class="k">null</span>) t = <span class="t">QingzhuSdk</span>.createTask(mac);\n    t.send(cmd, r -&gt; collect(r));\n}'},
     {t:'断线自动重连',d:'<b>永久连接。</b>声明重连策略后，设备重新被扫到才发起连接；用户主动断开会撤销登记，不在背后狂试。支持固定间隔与指数退避。',
      c:'<span class="t">ReconnectPolicy</span> policy =\n        <span class="t">ReconnectPolicy</span>.foreverWithBackoff(<span class="n">1_000L</span>, <span class="n">1.5f</span>);\ntask.send(<span class="t">QCommand</span>.builder()\n        .connect().reconnect(policy).build(), r -&gt; handle(r));'},
-    {t:'全局配置',d:'<b>一个配置中心。</b>并发容量、传输窗口、重试次数、命令超时、心跳节奏、写入窗口等统一配置；未声明的 key 会直接报错，避免配置静默失效。',
-     c:'<span class="t">QingzhuSdk</span>.setMaxConnections(<span class="n">0</span>);      <span class="c">// 0 = 按机型自动</span>\n<span class="t">QingzhuSdk</span>.setMaxTransfers(<span class="n">3</span>);\n<span class="t">QingzhuSdk</span>.setMaxRetries(<span class="n">3</span>);\n<span class="t">QingzhuSdk</span>.setCommandTimeoutMs(<span class="n">8_000L</span>);\n<span class="t">QingzhuSdk</span>.settings().listAll();    <span class="c">// 列出全部可配项</span>'}
+      {t:'全局配置',d:'<b>一个配置中心。</b>并发容量（连接数 = 传输数）、重试次数、命令超时、心跳节奏、写入窗口等统一配置；未声明的 key 会直接报错，避免配置静默失效。',
+       c:'<span class="t">QingzhuSdk</span>.setMaxConnections(<span class="n">0</span>);      <span class="c">// 0 = 按机型自动，连接数 = 传输数</span>\n<span class="t">QingzhuSdk</span>.setMaxRetries(<span class="n">3</span>);\n<span class="t">QingzhuSdk</span>.setCommandTimeoutMs(<span class="n">8_000L</span>);\n<span class="t">QingzhuSdk</span>.settings().listAll();    <span class="c">// 列出全部可配项</span>'}
   ];
   var tabs=[].slice.call(document.querySelectorAll('#tabs .tab'));
   var code=document.getElementById('tabCode'), desc=document.getElementById('tabDesc');

@@ -50,7 +50,8 @@ Qingzhu-BLE 是一个**以任务为中心**的 Android BLE SDK：一台设备就
 
 ## 本次更新
 
-- 建连默认串行，可按机型调到 2–4 台并行建连。扫描在一批建连期间集中暂停，空闲后续扫并保留扫描结果。
+- 建连固定串行，不再提供建连并发设置。扫描在一批建连期间集中暂停，空闲后续扫并保留扫描结果。
+- 传输数始终等于连接数：`setMaxConnections` 一个值同时控制两者，不再单独设置传输并发。
 - 系统 GATT 连接回调和协议初始化分别计时，默认各 30 秒。协议可以给配对或认证设置独立的初始化时限。
 - 主动删除任务会释放正在占用的建连许可，并阻止已经排队的连接重试。地址会轮换的协议可配置广播地址有效期。
 - 主端 Demo 和 Generic 模拟器适配 Android 15 的系统栏布局。
@@ -515,18 +516,15 @@ task.delete();      // 取消当前操作、断开连接，并从任务池移除
 ### 2.6 多设备调度
 
 ```java
-QingzhuSdk.setMaxConnections(0);        // 0 = 按设备建议值，1-N = 手动固定
-QingzhuSdk.setConnectConcurrency(1);    // 同时建连数，范围 1–4
-QingzhuSdk.setMaxTransfers(1);          // 1 = 串行传输
+QingzhuSdk.setMaxConnections(0);        // 0 = 按设备建议值，1-N = 手动固定；连接数 = 传输数
 QingzhuSdk.setMaxRetries(3);            // 连接/发送/寻人失败重试次数
 QingzhuSdk.setMaxPendingIntents(10_000); // 每设备待执行命令数（默认 10,000）
 QingzhuSdk.setConnectCallbackTimeoutMs(30_000); // GATT 连接状态回调兜底
 
 int currentCapacity = QingzhuSdk.getConcurrency();
-int connectingLimit = QingzhuSdk.getConnectConcurrency();
 ```
 
-同时保有连接数、正在建连数、正在传输数是三个独立上限。默认串行建连，目标机型验证稳定后再提高建连和传输并发。运行中降低建连上限时，已在建连的请求先完成，后续请求按新的上限放行。
+同时连接数和同时传输数由同一个值控制，运行中调整即时生效。建连握手固定逐台串行：多台同时握手在部分机型上会触发 GATT 133，串行只多出几秒，换来稳定。
 
 > `setMaxConnections(0)` 只在初始化时取一次建议值，不会根据运行结果自动调整。需要更高或更低的并发，请手动指定。
 
@@ -575,7 +573,7 @@ public void dispatch(CloudCommand cmd) {
 |---|---|
 | 排队粒度 | 每台设备一个 `QTask`，同一设备 FIFO、同一时刻只发一条 |
 | 默认上限 | 每台设备 10,000 条待发送命令，可用 `setMaxPendingIntents` 调整 |
-| 跨设备并发 | `setMaxConnections` 控制保有连接数，`setConnectConcurrency` 控制建连数，`setMaxTransfers` 控制传输数 |
+| 跨设备并发 | `setMaxConnections` 同时控制连接数和传输数；建连固定串行 |
 | 队列满 | `send` 回调 `TaskStage.BUSY`，不会覆盖或丢弃已接受的命令 |
 | 回调线程 | `TaskCallback` 在主线程回调，可直接更新 UI 或发送云端回执 |
 | 进程重启 | 队列在内存中，重启后丢失；云端需保留未确认指令并重新投递 |
@@ -693,7 +691,7 @@ task.send(QCommand.builder().send("{\"action\":\"setConfig\"}").build(), r -> ha
 |---|---|
 | 连接参数属于任务，不属于命令 | 「这台设备怎么连」是设备级信息；命令只描述「这次干什么」。core 只承载、不翻译，由协议在连接前钩子读取 |
 | 建连期间集中暂停扫描 | 一批连接共用一个暂停窗口，空闲后恢复原扫描。只等待新广播的请求需要扫描继续运行 |
-| 建连和传输分别限流 | 默认串行建连，已连设备按传输窗口并行。提高建连并发前需在目标手机上验证 |
+| 建连串行，传输跟随连接 | 建连握手逐台串行，已连设备按连接数并行传输。两者都不需要手动配置 |
 | 命令结果恰好回调一次 | 成功、失败、取消、删除、超时、拒收都从同一个终态收口，用原子完成标记挡住重复回调 |
 | 协议按运行时注册 | 编译期源码模块依赖 + 运行时 `ProtocolRegistry.register` 装配；插件声明可配项但不赋值 |
 | 大数据按「停滞」判超时 | 刷图 / OTA 数据量差异极大，按总时长容易误杀；有进展就续命，停滞才判失败，并配合 WakeLock 与写入窗口保序 |

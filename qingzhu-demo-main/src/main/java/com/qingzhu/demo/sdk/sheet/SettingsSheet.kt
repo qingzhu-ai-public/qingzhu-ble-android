@@ -15,7 +15,7 @@ import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.qingzhu.demo.sdk.SdkManager
 
 /**
- * 设置弹框：两个旋钮（同时连接数 = 自动学习 / 1-7，同时传输数 = 1-5）。
+ * 设置弹框：一个旋钮（同时连接数 = 同时传输数 = 自动学习 / 1-7）。
  * 通过 [SdkManager] 设置，不直接碰 QSdk。
  */
 object SettingsSheet {
@@ -33,10 +33,10 @@ object SettingsSheet {
         title.setTextColor(Color.parseColor("#20342B"))
         root.addView(title)
 
-        // ===== 同时连接数 =====
+        // ===== 同时连接数（= 同时传输数）=====
         val savedConn = SdkManager.getMaxConnections()
         val curConcurrency = SdkManager.getConcurrency()
-        addLabel(root, "同时连接数", "自动学习（SDK 自适应，当前建议 $curConcurrency），或手动指定 1-7")
+        addLabel(root, "同时连接数", "同时传输数与之相等。自动学习（SDK 自适应，当前建议 $curConcurrency），或手动指定 1-7")
         val connAuto = LinearLayout(ctx)
         connAuto.orientation = LinearLayout.HORIZONTAL
         root.addView(connAuto)
@@ -69,24 +69,6 @@ object SettingsSheet {
             }
         }
 
-        // ===== 同时传输数 =====
-        val savedTrans = SdkManager.getMaxTransfers()
-        addLabel(root, "同时传输数", "最多同时几台在发数据（大文件建议 1）")
-        val transNums = LinearLayout(ctx)
-        transNums.orientation = LinearLayout.HORIZONTAL
-        root.addView(transNums)
-        for (i in 1..7) {
-            transNums.addView(chip(ctx, "$i", i == savedTrans))
-        }
-        for (i in 0 until transNums.childCount) {
-            val idx = i
-            transNums.getChildAt(i).setOnClickListener {
-                for (j in 0 until transNums.childCount) {
-                    setChipActive(transNums.getChildAt(j) as TextView, j == idx)
-                }
-            }
-        }
-
         // ===== 取消 / 确认 =====
         val actions = LinearLayout(ctx)
         actions.orientation = LinearLayout.HORIZONTAL
@@ -106,19 +88,10 @@ object SettingsSheet {
             }
             SdkManager.setMaxConnections(conn) // 0 = 自动学习
 
-            var trans = 1
-            for (j in 0 until transNums.childCount) {
-                val c = transNums.getChildAt(j) as TextView
-                if (isChipActive(c)) {
-                    trans = c.text.toString().toInt()
-                }
-            }
-            SdkManager.setMaxTransfers(trans)
-
             dialog.dismiss()
             Toast.makeText(
                 ctx,
-                "已设置：连接 " + (if (conn == 0) "自动" else conn) + " · 传输 $trans",
+                "已设置：连接/传输 " + (if (conn == 0) "自动" else conn),
                 Toast.LENGTH_SHORT
             ).show()
         })

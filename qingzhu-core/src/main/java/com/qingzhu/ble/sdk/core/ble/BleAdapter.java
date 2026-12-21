@@ -52,15 +52,6 @@ public interface BleAdapter {
     default void resumeScanAfterConnect() {
     }
 
-    /** 并发建连数：1 = 串行（默认）；>1 = 多台同时建连。平台不支持时保持默认空实现 */
-    default void setConnectConcurrency(int n) {
-    }
-
-    /** 当前生效的并发建连数（默认 1） */
-    default int getConnectConcurrency() {
-        return 1;
-    }
-
     // ============ 连接 ============
 
     /** 连接设备（内部建连串行；重连策略由上层任务内核决定，这里只负责连这一次） */

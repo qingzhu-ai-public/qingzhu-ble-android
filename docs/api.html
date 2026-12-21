@@ -109,11 +109,8 @@ td code{font-size:.92em}
         <tr><td><code>deleteTask(String mac)</code></td><td>取消、断开、从任务池移除</td></tr>
         <tr><td><code>observeAll(Object owner, TaskListListener)</code></td><td>观察全部任务，注册后立即推一次全量快照</td></tr>
         <tr><td><code>snapshots()</code></td><td>当前所有任务的不可变快照列表</td></tr>
-        <tr><td><code>setMaxConnections(int)</code></td><td>并发连接数。0 = 用体检建议值，1-N = 手动固定</td></tr>
-        <tr><td><code>setConnectConcurrency(int)</code></td><td>同一时刻正在建连的设备数，范围 1–4，默认 1</td></tr>
-        <tr><td><code>getConnectConcurrency()</code></td><td>当前建连并发上限</td></tr>
-        <tr><td><code>setMaxTransfers(int)</code></td><td>传输窗口。1 = 串行，N = 最多 N 台同时发</td></tr>
-        <tr><td><code>setMaxRetries(int)</code></td><td>失败重试次数，默认 3</td></tr>
+          <tr><td><code>setMaxConnections(int)</code></td><td>并发连接数，同时也是同时传输数。0 = 用体检建议值，1-N = 手动固定。建连握手固定逐台串行</td></tr>
+          <tr><td><code>setMaxRetries(int)</code></td><td>失败重试次数，默认 3</td></tr>
         <tr><td><code>setMaxPendingIntents(int)</code></td><td>每设备指令队列上限，默认 10000；0 = 忙碌时直接失败</td></tr>
         <tr><td><code>setConnectCallbackTimeoutMs(long)</code></td><td>系统 GATT 连接状态回调，默认 30 秒。服务发现后的协议初始化由 <code>ProtocolPlugin.gattReadyTimeoutMs()</code> 单独控制</td></tr>
         <tr><td><code>getConcurrency()</code></td><td>当前生效的并发容量</td></tr>

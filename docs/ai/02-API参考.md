@@ -85,8 +85,7 @@ QingzhuSdk.startScan(
 
 | 方法 | 默认 | 说明 |
 |---|---|---|
-| `setMaxConnections(int n)` | 0 | 同时连接数；**0 = 按设备建议值（初始化时取一次，不自动学习）**，1-N = 手动固定 |
-| `setMaxTransfers(int n)` | 1 | 同时传输数；1 = 串行传输（推荐起点） |
+| `setMaxConnections(int n)` | 0 | 同时连接数，同时也是同时传输数；**0 = 按设备建议值（初始化时取一次，不自动学习）**，1-N = 手动固定 |
 | `setMaxRetries(int n)` | 3 | 连接失败 / 发送失败 / 寻人超时各算一次重试 |
 | `setMaxPendingIntents(int n)` | 10_000 | 每台设备待执行命令上限；**0 = 忙碌时直接失败（`BUSY`），不排队** |
 | `setConnectCallbackTimeoutMs(long ms)` | 20_000（最小 5_000） | 系统 `connectGatt` 回调兜底超时 |

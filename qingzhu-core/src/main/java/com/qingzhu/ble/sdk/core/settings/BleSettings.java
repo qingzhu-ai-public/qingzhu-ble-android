@@ -99,10 +99,7 @@ public final class BleSettings {
                             + "避免每台设备白等。批量短连接场景可调小（如 1500）"),
             ProtocolParam.ofLong("ble.releaseSettleMs", 1000L,
                     "连接释放后等待从机复位的时间（毫秒）：期间该设备的新连接请求排队。"
-                            + "批量短连接可调小提速，过小可能连上后认证无应答"),
-            ProtocolParam.ofInt("ble.connectConcurrency", 1,
-                    "并发建连数：1 = 串行（默认，最稳）；2~4 = 多台同时建连，批量场景提速。"
-                            + "并发过高会让 BLE 栈撞车（发现服务/写 CCCD 冲突），需实机验证")));
+                            + "批量短连接可调小提速，过小可能连上后认证无应答")));
 
     /** 全局唯一实例（声明在 CORE_SPECS 之后——构造函数依赖它已完成初始化） */
     private static final BleSettings INSTANCE = new BleSettings();

@@ -35,10 +35,8 @@ object SdkManager {
 
     private const val PREFS_NAME = "sdk_manager_settings"
     private const val KEY_MAX_CONNECTIONS = "settings.maxConnections"
-    private const val KEY_MAX_TRANSFERS = "settings.maxTransfers"
     private const val KEY_CONFIG_PREFIX = "bleConfig."
     private const val DEFAULT_MAX_CONNECTIONS = 0 // 自动学习
-    private const val DEFAULT_MAX_TRANSFERS = 1   // 串行
 
     private val deviceListeners = CopyOnWriteArrayList<(List<QDevice>) -> Unit>()
     private val taskListeners = CopyOnWriteArrayList<(List<QTask>) -> Unit>()
@@ -64,7 +62,6 @@ object SdkManager {
 
         // 恢复上次缓存的设置（重启 App 后依然生效）
         QingzhuSdk.setMaxConnections(getMaxConnections())
-        QingzhuSdk.setMaxTransfers(getMaxTransfers())
 
         // 恢复缓存的 SDK 可配项（BleSettings）：每次打开 App 加载并应用
         BleSettings.get().listAll().forEach { item ->
@@ -168,25 +165,16 @@ object SdkManager {
         }
     }
 
-    /** 缓存里的同时连接数设置：0 = 自动学习，1-7 = 手动指定 */
+    /** 缓存里的同时连接数设置（= 同时传输数）：0 = 自动学习，1-7 = 手动指定 */
     fun getMaxConnections(): Int = prefs.getInt(KEY_MAX_CONNECTIONS, DEFAULT_MAX_CONNECTIONS)
-
-    /** 缓存里的同时传输数设置：1 = 串行 */
-    fun getMaxTransfers(): Int = prefs.getInt(KEY_MAX_TRANSFERS, DEFAULT_MAX_TRANSFERS)
 
     /** 当前连接并发容量（自动学习时 = SDK 自适应建议值；手动时 = 用户指定值） */
     fun getConcurrency(): Int = QingzhuSdk.getConcurrency()
 
-    /** 同时连接数：0 = 自动学习。写入缓存 + 立即生效。 */
+    /** 同时连接数 = 同时传输数：0 = 自动学习。写入缓存 + 立即生效。 */
     fun setMaxConnections(n: Int) {
         prefs.edit().putInt(KEY_MAX_CONNECTIONS, n).apply()
         QingzhuSdk.setMaxConnections(n)
-    }
-
-    /** 同时传输数：1 = 串行。写入缓存 + 立即生效。 */
-    fun setMaxTransfers(n: Int) {
-        prefs.edit().putInt(KEY_MAX_TRANSFERS, n).apply()
-        QingzhuSdk.setMaxTransfers(n)
     }
 
     // ===== SDK 可配项（BleSettings）缓存 + 设置 =====

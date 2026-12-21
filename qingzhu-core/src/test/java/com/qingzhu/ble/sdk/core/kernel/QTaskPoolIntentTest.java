@@ -29,6 +29,7 @@ import org.robolectric.Shadows;
 import org.robolectric.annotation.Config;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -53,7 +54,6 @@ public class QTaskPoolIntentTest {
     public void setUp() {
         adapter = new FakeBleAdapter();
         pool = new QTaskPool(adapter, 0);
-        pool.setMaxTransfers(1);
         pool.setMaxPendingIntents(8);
         device = new QDevice("AA:BB:CC:DD:EE:01", "device", -40, ProtocolType.of("test"));
     }
@@ -399,6 +399,93 @@ public class QTaskPoolIntentTest {
         assertEquals(expected, adapter.sentCommands.size());
     }
 
+    /** 等待一段时间后确认发送数不再增加（给可能误放的许可留出被消费的时间窗口） */
+    private void assertSendCountStays(int expected) {
+        long deadline = System.currentTimeMillis() + 300L;
+        while (System.currentTimeMillis() < deadline) {
+            idle();
+            try {
+                Thread.sleep(10L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        idle();
+        assertEquals(expected, adapter.sentCommands.size());
+    }
+
+    /** 第二台设备（与 setUp 中的 device 地址不同）连接成功，返回处于 CONNECTED 的任务 */
+    private QTask connectedSecondDevice() {
+        QDevice second = new QDevice("AA:BB:CC:DD:EE:02", "device2", -50, ProtocolType.of("test"));
+        QTask task = pool.createTask(second);
+        task.connect(null);
+        idle();
+        adapter.connectSink.onConnected(second.getMac());
+        idle();
+        assertEquals(TaskState.CONNECTED, task.getState());
+        return task;
+    }
+
+    @Test
+    public void transferFollowsConnectionCapacityWhenCapacityIsOne() {
+        QTask first = connectedTask();
+        QTask second = connectedSecondDevice();
+
+        first.send(QCommand.builder().send("{}").keepConnected().build(), null);
+        waitForSendCount(1);
+        second.send(QCommand.builder().send("{}").keepConnected().build(), null);
+        assertSendCountStays(1); // 容量 1：第二台必须等第一台发完
+        assertEquals(TaskState.SENDING, first.getState());
+        assertEquals(TaskState.CONNECTED, second.getState());
+
+        adapter.sendSinks.get("AA:BB:CC:DD:EE:01").onDone("ok");
+        waitForSendCount(2);
+        assertEquals(TaskState.SENDING, second.getState());
+    }
+
+    @Test
+    public void transferFollowsConnectionCapacityWhenCapacityIsTwo() {
+        adapter.concurrency = 2;
+        QTask first = connectedTask();
+        QTask second = connectedSecondDevice();
+
+        first.send(QCommand.builder().send("{}").keepConnected().build(), null);
+        second.send(QCommand.builder().send("{}").keepConnected().build(), null);
+        waitForSendCount(2);
+        assertEquals(TaskState.SENDING, first.getState());
+        assertEquals(TaskState.SENDING, second.getState());
+    }
+
+    @Test
+    public void loweringCapacityWhileSendingTakesEffectAfterCurrentTransfer() {
+        adapter.concurrency = 2;
+        QTask first = connectedTask();
+        QTask second = connectedSecondDevice();
+        QTask third = pool.createTask(
+                new QDevice("AA:BB:CC:DD:EE:03", "device3", -60, ProtocolType.of("test")));
+        third.connect(null);
+        idle();
+        adapter.connectSink.onConnected("AA:BB:CC:DD:EE:03");
+        idle();
+
+        first.send(QCommand.builder().send("{}").keepConnected().build(), null);
+        second.send(QCommand.builder().send("{}").keepConnected().build(), null);
+        waitForSendCount(2);
+
+        // 运行中把容量调回 1：正在发的两台继续，第三台要等到 active 降到 1 以下才能进
+        adapter.concurrency = 1;
+        third.send(QCommand.builder().send("{}").keepConnected().build(), null);
+        assertSendCountStays(2);
+
+        adapter.sendSinks.get("AA:BB:CC:DD:EE:01").onDone("ok");
+        assertSendCountStays(2); // 仍有 1 台在发，已到容量上限
+
+        adapter.sendSinks.get("AA:BB:CC:DD:EE:02").onDone("ok");
+        waitForSendCount(3);
+        assertEquals(TaskState.SENDING, third.getState());
+    }
+
     private void idle() {
         Shadows.shadowOf(Looper.getMainLooper()).idle();
     }
@@ -411,8 +498,10 @@ public class QTaskPoolIntentTest {
         int connectCalls;
         int disconnectCalls;
         int abortCalls;
+        int concurrency = 1;
         ConnectSink connectSink;
         SendSink sendSink;
+        final Map<String, SendSink> sendSinks = new HashMap<>();
         final List<String> sentCommands = new ArrayList<>();
 
         @Override
@@ -447,6 +536,7 @@ public class QTaskPoolIntentTest {
         public void send(String mac, String json, Map<String, Object> attachments, SendSink sink) {
             sentCommands.add(json);
             sendSink = sink;
+            sendSinks.put(mac, sink);
         }
 
         @Override
@@ -461,11 +551,12 @@ public class QTaskPoolIntentTest {
 
         @Override
         public void setConcurrency(int n) {
+            concurrency = n;
         }
 
         @Override
         public int concurrency() {
-            return 1;
+            return concurrency;
         }
     }
 }

@@ -27,7 +27,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -37,7 +36,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * <p>核心规则：
  * <ul>
  *   <li>任务 = 设备 + 可选命令；有命令自动跑（寻找 → 排队 → 连接 → 发送），无命令待机。</li>
- *   <li>两个窗口：连接窗口（交给 ConnectionPool 的并发容量）、传输窗口（本池的 Semaphore）。</li>
+ *   <li>两个窗口：连接窗口（交给 ConnectionPool 的并发容量）、传输窗口（本池的 TransferGate，容量跟随连接窗口）。</li>
  *   <li>循环无终态：办完 / 取消回待机，只有 {@link #delete} 才离场。</li>
  *   <li>占位任务（只给 mac）先寻人，找到后把 QDevice 填进任务。</li>
  * </ul>
@@ -47,7 +46,6 @@ public final class QTaskPool {
     private static final String TAG = "QTaskPool";
     private static final String KEY_COMMAND_TIMEOUT_MS = "ble.commandTimeoutMs";
 
-    private static final int DEFAULT_MAX_TRANSFERS = 1;
     private static final int DEFAULT_MAX_RETRIES = 3;
     /** 每台设备默认待发送队列上限；显式调大，避免批量/高频指令被 BUSY 拒绝 */
     private static final int DEFAULT_MAX_PENDING_INTENTS = 10_000;
@@ -69,7 +67,12 @@ public final class QTaskPool {
     private final AtomicLong idSeq = new AtomicLong();
     private final AtomicLong intentSeq = new AtomicLong();
 
-    private volatile Semaphore transferGate = new Semaphore(DEFAULT_MAX_TRANSFERS);
+    /**
+     * 传输窗口闸门：容量始终等于连接池的并发容量（{@link BleAdapter#concurrency()}），
+     * 即「同时传输数 = 同时连接数」，不单独对外开放。每次取许可时现读容量，
+     * 所以运行中调整连接数会立即生效，不会出现旧许可泄漏到新闸门的问题。
+     */
+    private final TransferGate transferGate;
     /** 按 mac（大写）索引：createTask / getTask / deleteTask 统一经此解析，避免同一设备产生两个任务 */
     private final Map<String, TaskImpl> byMac = new ConcurrentHashMap<>();
     /** 池级观察者：任务增删或状态变化时回调全量不可变快照 */
@@ -84,6 +87,8 @@ public final class QTaskPool {
     public QTaskPool(BleAdapter adapter, int maxRetries) {
         this.adapter = adapter;
         this.maxRetries = maxRetries;
+        // 传输窗口容量始终 = 连接池并发容量，运行中调整连接数即时生效
+        this.transferGate = new TransferGate(adapter::concurrency);
     }
 
     /** 池级观察者回调（在主线程调用） */
@@ -115,11 +120,6 @@ public final class QTaskPool {
     /** 任务池需要扫描（寻人/重寻址）时的回调：上层据此自动开启扫描，不依赖 UI 页面是否在扫描页 */
     public void setScanRequiredListener(Runnable listener) {
         this.scanRequiredListener = listener;
-    }
-
-    /** 设置传输并发度（1 = 串行，N = 最多 N 台同时传） */
-    public void setMaxTransfers(int n) {
-        this.transferGate = new Semaphore(Math.max(1, n));
     }
 
     /** 设置任务失败自动重试次数（连接失败 / 发送失败 / 寻人超时都算一次失败）。
@@ -1050,5 +1050,60 @@ public final class QTaskPool {
                 poolObservers.forEach(o -> o.onChanged(all));
             }
         });
+    }
+
+    /**
+     * 容量动态的传输闸门：容量每次都从 {@code capacitySupplier} 现读（即连接池并发容量），
+     * 所以运行中调整连接数会立即生效。实现上用 {@code ReentrantLock} + 条件队列：
+     * acquire 时容量未满直接放行，否则限时等待；release 时直接把许可移交给队首等待者，
+     * 不增减计数，避免「替换 Semaphore 导致旧许可泄漏 / 上限漂移」的问题。
+     */
+    static final class TransferGate {
+
+        private final java.util.concurrent.locks.ReentrantLock lock =
+                new java.util.concurrent.locks.ReentrantLock();
+        private final java.util.concurrent.locks.Condition hasRoom = lock.newCondition();
+        private final java.util.function.IntSupplier capacitySupplier;
+        private int active = 0;
+
+        TransferGate(java.util.function.IntSupplier capacitySupplier) {
+            this.capacitySupplier = capacitySupplier;
+        }
+
+        /** 限时尝试获取一个传输许可；true = 已获得，false = 超时未获得 */
+        boolean tryAcquire(long timeout, TimeUnit unit) throws InterruptedException {
+            long nanos = unit.toNanos(timeout);
+            lock.lockInterruptibly();
+            try {
+                while (active >= capacity()) {
+                    if (nanos <= 0L) {
+                        return false;
+                    }
+                    nanos = hasRoom.awaitNanos(nanos);
+                }
+                active++;
+                return true;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        /** 归还一个传输许可 */
+        void release() {
+            lock.lock();
+            try {
+                if (active > 0) {
+                    active--;
+                }
+                hasRoom.signalAll();
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        /** 当前生效容量（至少 1） */
+        private int capacity() {
+            return Math.max(1, capacitySupplier.getAsInt());
+        }
     }
 }

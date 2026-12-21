@@ -141,24 +141,9 @@ public final class QingzhuSdk {
 
     // ---- 调度旋钮 ----
 
-    /** 同时连接数：0 = 自动（默认），1-N = 手动 */
+    /** 同时连接数 = 同时传输数：0 = 自动（按设备建议值，默认），1-N = 手动固定 */
     public static void setMaxConnections(int n) {
         QSdk.getInstance().setMaxConnections(n);
-    }
-
-    /** 同时执行建连流程的数量，范围 1–4，默认 1。 */
-    public static void setConnectConcurrency(int n) {
-        QSdk.getInstance().setConnectConcurrency(n);
-    }
-
-    /** 当前生效的并发建连数。 */
-    public static int getConnectConcurrency() {
-        return QSdk.getInstance().getConnectConcurrency();
-    }
-
-    /** 同时传输数：1 = 串行，N = 最多 N 台同时传 */
-    public static void setMaxTransfers(int n) {
-        QSdk.getInstance().setMaxTransfers(n);
     }
 
     /** 任务失败自动重试次数（连接失败/发送失败/寻人超时各算一次），默认 3 */

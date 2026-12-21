@@ -90,18 +90,18 @@ public class ConnectionPoolReleaseTest {
     }
 
     @Test
-    public void loweringConnectConcurrencyReclaimsIdlePermits() throws Exception {
+    public void connectHandshakeIsStrictlySerial() throws Exception {
+        // 建连握手固定串行：一台设备握手中，第二台必须排队，直到第一台建连终态
         QDevice waitingDevice = new QDevice("AA:00:00:00:00:02", "waiting-test", -55, TYPE);
         ScanCache.getInstance().update(waitingDevice);
         try {
-            pool.setConnectConcurrency(4);
-            pool.setConnectConcurrency(1);
             connect();
             pool.requestConnect(waitingDevice, unusedListener());
             assertFalse(unexpectedConnect.await(500, TimeUnit.MILLISECONDS));
             assertEquals(1, starts.get());
 
-            pool.setConnectConcurrency(2);
+            // 第一台建连失败（终态）后，排队的第二台才被放行
+            failPendingConnect();
             assertTrue(unexpectedConnect.await(3, TimeUnit.SECONDS));
         } finally {
             pool.release(waitingDevice.getMac());

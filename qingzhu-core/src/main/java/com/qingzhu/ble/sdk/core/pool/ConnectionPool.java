@@ -19,7 +19,6 @@ import com.qingzhu.ble.sdk.core.settings.AddressFreshnessPolicy;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.Semaphore;
 
 /**
  * 连接槎位调度器，语义对齐 ThreadPoolExecutor：core/max 决定同时能有几个连接活跃，
@@ -145,27 +144,18 @@ public final class ConnectionPool {
                 t.setDaemon(true);
                 return t;
             });
-    /** 建连并发上限（线程池容量）；实际并发由 connectConcurrency 经信号量控制 */
+    /** 建连并发上限（线程池容量）；实际并发由 CONNECT_CONCURRENCY 经信号量控制 */
     private static final int MAX_CONNECT_CONCURRENCY = 4;
-    /** 实际允许的并发建连数（默认 1 = 串行；批量场景可调到 2~3 提速） */
-    private volatile int connectConcurrency = 1;
+    /**
+     * 实际允许的并发建连数。<b>锁死为 1（串行握手），不对外放开。</b>
+     * 2026-12-04 批量实测：多台同时握手在三星等机型上易触发 GATT 133
+     * （认证应答丢失/栈资源竞争），且串行后总耗时仅增约 4~5s，稳定性收益远大于耗时代价。
+     */
+    private static final int CONNECT_CONCURRENCY = 1;
     /** 并发建连许可：doAcquireSlot 进入时取、建连终态放行时释放 */
-    private final ConnectPermits connectPermits = new ConnectPermits();
+    private final java.util.concurrent.Semaphore connectPermits =
+            new java.util.concurrent.Semaphore(CONNECT_CONCURRENCY, true);
 
-    private static final class ConnectPermits extends Semaphore {
-        private ConnectPermits() {
-            super(1, true);
-        }
-
-        private void resize(int delta) {
-            if (delta > 0) {
-                release(delta);
-            } else {
-                // Permit debt drains as existing attempts finish, before new attempts may enter.
-                reducePermits(-delta);
-            }
-        }
-    }
     /**
      * 正在占用建连闸门的放行信号（mac -> latch）。
      * 建连途中被主动释放（页面退出 / 任务删除）时，连接流程不会再回调 onConnected/onFailed，
@@ -334,7 +324,7 @@ public final class ConnectionPool {
     }
 
     /**
-     * 把请求交给建连闸门执行：同一时刻最多 {@link #connectConcurrency} 台在建连。
+     * 把请求交给建连闸门执行：同一时刻最多 {@link #CONNECT_CONCURRENCY} 台在建连。
      *
      * <p>默认 1（串行）最稳——Android BLE 栈并发建连容易撞车（CCCD 写返回
      * GATT_INVALID_HANDLE、认证应答串台）。批量场景可调到 2~3 提速，需实机验证。
@@ -359,29 +349,6 @@ public final class ConnectionPool {
                 evaluateScanGate(); // 在途归零且无排队 → 起宽限定时器，期满恢复扫描
             }
         });
-    }
-
-    /**
-     * 并发建连数（1 = 串行，默认；2~4 = 并行提速）。
-     * 增大立即生效；减小不阻塞调用线程，等正在建连的结束、许可自然收敛。
-     */
-    public void setConnectConcurrency(int n) {
-        int target = Math.max(1, Math.min(MAX_CONNECT_CONCURRENCY, n));
-        synchronized (this) {
-            int current = connectConcurrency;
-            if (target == current) {
-                return;
-            }
-            connectPermits.resize(target - current);
-            connectConcurrency = target;
-            QLog.i(TAG, "并发建连数调整为 " + target + (target > current
-                    ? "（放行 " + (target - current) + " 个许可）" : "（等待在途建连结束后收敛）"));
-        }
-    }
-
-    /** 当前生效的并发建连数 */
-    public int getConnectConcurrency() {
-        return connectConcurrency;
     }
 
     private void doAcquireSlot(ConnectRequest request, QDevice device) {

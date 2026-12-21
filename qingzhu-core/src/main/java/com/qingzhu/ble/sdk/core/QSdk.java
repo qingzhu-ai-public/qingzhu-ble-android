@@ -252,28 +252,13 @@ public final class QSdk {
 
     // ============ 调度参数 ============
 
-    /** 同时连接数：0 = 自动，1-N = 手动 */
+    /**
+     * 同时连接数，同时也是同时传输数（两者始终相等）：0 = 自动（按设备硬件建议值），1-N = 手动固定。
+     * 运行中调整即时生效：连接池按新容量收放，传输窗口同步跟随。
+     */
     public void setMaxConnections(int n) {
         ensureInit();
         adapter.setConcurrency(n);
-    }
-
-    /** 并发建连数：1 = 串行（默认，最稳）；2~4 = 多台同时建连提速 */
-    public void setConnectConcurrency(int n) {
-        ensureInit();
-        adapter.setConnectConcurrency(n);
-    }
-
-    /** 当前生效的并发建连数 */
-    public int getConnectConcurrency() {
-        ensureInit();
-        return adapter.getConnectConcurrency();
-    }
-
-    /** 同时传输数：1 = 串行，N = 最多 N 台同时传 */
-    public void setMaxTransfers(int n) {
-        ensureInit();
-        taskPool.setMaxTransfers(n);
     }
 
     /** 任务失败自动重试次数：连接失败 / 发送失败 / 寻人超时都算一次。0 = 不重试，默认 3。 */
